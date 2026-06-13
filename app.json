@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "Hisabi",
+    "slug": "hisabi",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/hisabi-icon.png",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "platforms": [
+      "ios",
+      "android",
+      "web"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.hisabi.app"
+    },
+    "android": {
+      "package": "com.hisabi.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/hisabi-adaptive-icon.png",
+        "backgroundColor": "#087EA3"
+      }
+    },
+    "splash": {
+      "image": "./assets/hisabi-splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#EAF6FF"
+    },
+    "plugins": [
+      "expo-sqlite",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Allow Hisabi to access photos for business profile media.",
+          "savePhotosPermission": "Allow Hisabi to save business cards and exported images to your gallery.",
+          "isAccessMediaLocationEnabled": false,
+          "granularPermissions": [
+            "photo"
+          ]
+        }
+      ]
+    ]
+  }
+}

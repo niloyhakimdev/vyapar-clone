@@ -1,0 +1,51 @@
+node_modules/
+
+# Expo and React Native local state
+.expo/
+.expo-shared/
+dist/
+web-build/
+
+# Logs
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+expo-start*.log
+expo-dev*.log
+expo-ui*.log
+*.log
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Native build outputs and local IDE files
+android/.gradle/
+android/build/
+android/app/build/
+android/app/release/
+android/local.properties
+android/.cxx/
+android/app/.cxx/
+ios/build/
+ios/Pods/
+ios/DerivedData/
+*.apk
+*.aab
+*.apks
+
+# Signing and private keys
+*.jks
+*.p8
+*.p12
+*.key
+*.keystore
+!android/app/debug.keystore
+*.mobileprovision
+
+# Misc
+coverage/
+*.orig.*
+.DS_Store
+Thumbs.db
