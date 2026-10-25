@@ -21,10 +21,14 @@ async function cacheAndEncodeImage(uri: string, fileName: string) {
   await ensureMediaRoot();
   const destination = mediaRoot ? `${mediaRoot}${fileName}` : uri;
   if (mediaRoot) {
-    await FileSystem.copyAsync({ from: uri, to: destination });
+    try {
+      await FileSystem.copyAsync({ from: uri, to: destination });
+      return destination;
+    } catch {
+      return uri;
+    }
   }
-  const base64 = await FileSystem.readAsStringAsync(destination, { encoding: FileSystem.EncodingType.Base64 });
-  return `data:image/png;base64,${base64}`;
+  return uri;
 }
 
 export async function pickAndCacheBusinessLogo() {

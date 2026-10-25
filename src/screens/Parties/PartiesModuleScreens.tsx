@@ -9,7 +9,7 @@ import { DbRow } from '../../repositories/BaseRepository';
 import { repositories } from '../../repositories/Repositories';
 import { useAuthStore } from '../../store/useAuthStore';
 import { exportAndPrintReport, exportAndShareReport, exportReport } from '../../services/ActionService';
-import { getPartyLedger, type RecentTransactionRow } from '../../services/ReportService';
+import { calculatePartyLedgerEntry, getPartyLedger, type RecentTransactionRow } from '../../services/ReportService';
 import {
   BalanceType,
   compactMoney,
@@ -50,14 +50,17 @@ function currentMonthLabel() {
   return `${start.toLocaleDateString('en-GB', options)} - ${end.toLocaleDateString('en-GB', options)}`;
 }
 
-function mapLedgerRows(rows: RecentTransactionRow[]) {
-  let balance = 0;
+function mapLedgerRows(
+  rows: RecentTransactionRow[],
+  kind: PartyKind = 'customer',
+  openingBalance = 0,
+) {
+  let balance = openingBalance;
   const chronological = [...rows].reverse().map((row) => {
-    const debit = row.direction === 'in' ? Number(row.amount ?? 0) : 0;
-    const credit = row.direction === 'out' ? Number(row.amount ?? 0) : 0;
-    balance += debit - credit;
+    const { debit, credit, delta } = calculatePartyLedgerEntry(row, kind);
+    balance += delta;
     return {
-      id: row.id,
+      id: `${row.kind}-${row.id}`,
       date: formatStoredDate(row.date),
       partyName: row.party_name || '',
       transactionNo: row.title || row.type,
@@ -88,6 +91,7 @@ function mapStoredParty(row: DbRow, kind: PartyKind): PartyModuleRecord {
     lastTransactionDate: updatedDate,
     lastPurchaseDate: kind === 'supplier' ? updatedDate : undefined,
     active: textValue(row.status, 'active') !== 'inactive',
+    creditLimit: Number(row.credit_limit ?? 0) || 0,
   };
 }
 
@@ -250,6 +254,7 @@ function PartyDirectoryScreen({ navigation, kind }: { navigation: any; kind: Par
         balanceType: party.balanceType === 'receivable' ? 'receivable' : 'payable',
         billingAddress: party.address,
         email: party.email,
+        creditLimit: party.creditLimit,
       },
     });
   };
@@ -336,7 +341,12 @@ function PartyDirectoryScreen({ navigation, kind }: { navigation: any; kind: Par
             placeholderTextColor="#9AA1AD"
             allowFontScaling={false}
           />
-          <Ionicons name="filter-outline" size={22} color="#7A8391" />
+          <TouchableOpacity
+            activeOpacity={0.7}
+            onPress={() => setFilter((f) => f === 'all' ? 'active' : f === 'active' ? 'due' : 'all')}
+          >
+            <Ionicons name="filter-outline" size={22} color={filter !== 'all' ? '#087EA3' : '#7A8391'} />
+          </TouchableOpacity>
         </View>
 
         <View style={styles.chipRow}>
@@ -360,7 +370,10 @@ function PartyDirectoryScreen({ navigation, kind }: { navigation: any; kind: Par
                   </View>
                   <View style={styles.partyMain}>
                     <Text style={styles.partyName} numberOfLines={1} allowFontScaling={false}>{party.name}</Text>
-                    <Text style={styles.partyMeta} numberOfLines={1} allowFontScaling={false}>{party.phone || t('party_details.add_phone')}</Text>
+                    <Text style={styles.partyMeta} numberOfLines={1} allowFontScaling={false}>
+                      {party.phone || t('party_details.add_phone')}
+                      {party.creditLimit && party.creditLimit > 0 ? ` • ${t('party.credit_limit')}: ${money(party.creditLimit)}` : ''}
+                    </Text>
                   </View>
                   <View style={[styles.balanceBadge, { backgroundColor: colors.bg }]}>
                     <Ionicons name={colors.icon} size={13} color={colors.text} />
@@ -469,9 +482,9 @@ export function PartyStatementScreen({ navigation, route }: any) {
   const companyId = useAuthStore((state) => state.companyId);
   const partyId = route?.params?.partyId ? String(route.params.partyId) : '';
   const partyName = route?.params?.partyName as string | undefined;
+  const routePartyKind = route?.params?.partyKind as PartyKind | undefined;
   const [rows, setRows] = useState<StatementRecord[]>([]);
-  const opening = rows[0]?.balance || 0;
-  const closing = rows[rows.length - 1]?.balance || 0;
+  const [openingBalance, setOpeningBalance] = useState(0);
 
   useFocusEffect(
     useCallback(() => {
@@ -480,18 +493,45 @@ export function PartyStatementScreen({ navigation, route }: any) {
         setRows([]);
         return undefined;
       }
-      getPartyLedger(companyId, partyId)
-        .then((ledgerRows) => {
-          if (mounted) setRows(mapLedgerRows(ledgerRows));
-        })
-        .catch(() => {
+
+      const load = async () => {
+        try {
+          let kind: PartyKind = routePartyKind || 'customer';
+          let initialOpening = 0;
+
+          const kinds: PartyKind[] = routePartyKind ? [routePartyKind] : ['customer', 'supplier'];
+          for (const k of kinds) {
+            const repo = k === 'customer' ? repositories.customers : repositories.suppliers;
+            const partyRow = await repo.findById(partyId);
+            if (partyRow && String(partyRow.company_id) === companyId && Number(partyRow.is_deleted ?? 0) === 0) {
+              kind = k;
+              initialOpening = Number(partyRow.opening_balance ?? 0);
+              break;
+            }
+          }
+
+          if (mounted) setOpeningBalance(initialOpening);
+
+          const ledgerRows = await getPartyLedger(companyId, partyId);
+          if (mounted) {
+            setRows(mapLedgerRows(ledgerRows, kind, initialOpening));
+          }
+        } catch (error) {
+          console.warn('Failed to load party statement', error);
           if (mounted) setRows([]);
-        });
+        }
+      };
+
+      void load();
+
       return () => {
         mounted = false;
       };
-    }, [companyId, partyId]),
+    }, [companyId, partyId, routePartyKind]),
   );
+
+  const closing = rows.length ? rows[0].balance : openingBalance;
+  const opening = openingBalance;
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -529,6 +569,7 @@ export function PartyLedgerScreen({ navigation, route }: any) {
   const companyId = useAuthStore((state) => state.companyId);
   const partyId = route?.params?.partyId ? String(route.params.partyId) : '';
   const partyName = route?.params?.partyName as string | undefined;
+  const routePartyKind = route?.params?.partyKind as PartyKind | undefined;
   const [rows, setRows] = useState<StatementRecord[]>([]);
 
   useFocusEffect(
@@ -538,17 +579,39 @@ export function PartyLedgerScreen({ navigation, route }: any) {
         setRows([]);
         return undefined;
       }
-      getPartyLedger(companyId, partyId)
-        .then((ledgerRows) => {
-          if (mounted) setRows(mapLedgerRows(ledgerRows));
-        })
-        .catch(() => {
+
+      const load = async () => {
+        try {
+          let kind: PartyKind = routePartyKind || 'customer';
+          let initialOpening = 0;
+
+          const kinds: PartyKind[] = routePartyKind ? [routePartyKind] : ['customer', 'supplier'];
+          for (const k of kinds) {
+            const repo = k === 'customer' ? repositories.customers : repositories.suppliers;
+            const partyRow = await repo.findById(partyId);
+            if (partyRow && String(partyRow.company_id) === companyId && Number(partyRow.is_deleted ?? 0) === 0) {
+              kind = k;
+              initialOpening = Number(partyRow.opening_balance ?? 0);
+              break;
+            }
+          }
+
+          const ledgerRows = await getPartyLedger(companyId, partyId);
+          if (mounted) {
+            setRows(mapLedgerRows(ledgerRows, kind, initialOpening));
+          }
+        } catch (error) {
+          console.warn('Failed to load party ledger', error);
           if (mounted) setRows([]);
-        });
+        }
+      };
+
+      void load();
+
       return () => {
         mounted = false;
       };
-    }, [companyId, partyId]),
+    }, [companyId, partyId, routePartyKind]),
   );
 
   return (

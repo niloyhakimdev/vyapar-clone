@@ -2,6 +2,8 @@ import { queryAll, queryFirst, runInTransaction } from '../database/sqlite';
 import { InvoiceType } from '../types/domain';
 import { createId } from '../utils/id';
 import { nowIso } from '../utils/dates';
+import { enqueueEntityMutation } from '../offline/offlineQueue';
+import { convertToBaseQuantity } from '../utils/unitConversion';
 
 export type DocumentLineInput = {
   id?: string;
@@ -178,6 +180,9 @@ export async function saveDocument(input: DocumentInput) {
           await applyStockMovement(db, input.companyId, existing.type as InvoiceType, line, now, true);
         }
       }
+      if (documentAffectsPartyBalance(existing.type as InvoiceType) && existing.status !== 'cancelled' && existing.party_id) {
+        await applyPartyBalance(db, input.companyId, existing.type as InvoiceType, existing.party_id, existing.total, now, true);
+      }
       await db.runAsync(
         "UPDATE invoice_items SET is_deleted = 1, deleted_at = ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND invoice_id = ? AND is_deleted = 0",
         now,
@@ -289,9 +294,23 @@ export async function saveDocument(input: DocumentInput) {
       }
     }
 
+    if (documentAffectsPartyBalance(input.type) && status !== 'cancelled' && input.partyId) {
+      await applyPartyBalance(db, input.companyId, input.type, input.partyId, total, now, false);
+    }
+
     if (paidAmount > 0 && !input.id) {
       await createOpeningPayment(db, input, invoiceId, paidAmount, now);
     }
+
+    try {
+      await enqueueEntityMutation({
+        companyId: input.companyId,
+        entityType: 'invoices',
+        entityId: invoiceId,
+        operation: input.id ? 'update' : 'create',
+        payload: { id: invoiceId, ...input },
+      });
+    } catch {}
 
     await db.runAsync(
       `INSERT INTO activity_logs (id, company_id, user_id, entity_type, entity_id, action, message, metadata, created_at)
@@ -324,6 +343,50 @@ export async function softDeleteDocument(companyId: string, id: string, userId?:
       for (const line of lines) {
         await applyStockMovement(db, companyId, existing.type as InvoiceType, line, now, true);
       }
+    }
+    if (documentAffectsPartyBalance(existing.type as InvoiceType) && existing.status !== 'cancelled' && existing.party_id) {
+      await applyPartyBalance(db, companyId, existing.type as InvoiceType, existing.party_id, existing.total, now, true);
+    }
+    const openingPayments = await db.getAllAsync<{ id: string; amount: number; direction: string }>(
+      'SELECT id, amount, direction FROM payments WHERE company_id = ? AND invoice_id = ? AND is_deleted = 0',
+      companyId,
+      id,
+    );
+    for (const p of openingPayments) {
+      if (existing.party_id) {
+        const isCustomer = existing.type === 'sale' || existing.type === 'sale_return';
+        const table = isCustomer ? 'customers' : 'suppliers';
+        const isStandard = existing.type === 'sale' || existing.type === 'purchase';
+        const reverseDelta = isStandard ? p.amount : -p.amount;
+        await db.runAsync(
+          `UPDATE ${table} SET current_balance = current_balance + ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
+          reverseDelta,
+          now,
+          companyId,
+          existing.party_id,
+        );
+      }
+      const signedCash = p.direction === 'in' ? -p.amount : p.amount;
+      await db.runAsync(
+        'UPDATE cash_accounts SET current_balance = current_balance + ?, updated_at = ?, version = version + 1 WHERE id = ?',
+        signedCash,
+        now,
+        companyId,
+      );
+      await db.runAsync(
+        'UPDATE payments SET is_deleted = 1, deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND company_id = ?',
+        now,
+        now,
+        p.id,
+        companyId,
+      );
+      await db.runAsync(
+        'UPDATE cash_transactions SET is_deleted = 1, deleted_at = ?, updated_at = ?, version = version + 1 WHERE payment_id = ? AND company_id = ?',
+        now,
+        now,
+        p.id,
+        companyId,
+      );
     }
     await db.runAsync("UPDATE invoices SET is_deleted = 1, deleted_at = ?, updated_at = ?, version = version + 1 WHERE id = ? AND company_id = ?", now, now, id, companyId);
     await db.runAsync("UPDATE invoice_items SET is_deleted = 1, deleted_at = ?, updated_at = ?, version = version + 1 WHERE invoice_id = ? AND company_id = ?", now, now, id, companyId);
@@ -420,12 +483,30 @@ async function applyStockMovement(
   reverse: boolean,
 ) {
   if (!line.product_id) return;
-  const current = await db.getFirstAsync('SELECT current_stock, purchase_price FROM products WHERE id = ? AND company_id = ? LIMIT 1', line.product_id, companyId) as
-    | { current_stock?: number; purchase_price?: number }
+  const current = await db.getFirstAsync(
+    'SELECT unit, secondary_unit, conversion_rate, current_stock, purchase_price FROM products WHERE id = ? AND company_id = ? LIMIT 1',
+    line.product_id,
+    companyId,
+  ) as
+    | { unit?: string; secondary_unit?: string; conversion_rate?: number; current_stock?: number; purchase_price?: number }
     | null;
   if (!current) return;
-  const movement = stockMovementFor(type, line.quantity, reverse);
+
+  const effectiveQty = convertToBaseQuantity(
+    line.quantity,
+    line.unit,
+    current.unit || 'PCS',
+    current.secondary_unit,
+    current.conversion_rate,
+  );
+
+  const movement = stockMovementFor(type, effectiveQty, reverse);
   const balanceAfter = Number(current.current_stock ?? 0) + movement.qtyIn - movement.qtyOut;
+  const conversionNote =
+    line.unit && current.unit && line.unit.toUpperCase() !== current.unit.toUpperCase()
+      ? `${line.quantity} ${line.unit} (converted to ${effectiveQty.toFixed(2)} ${current.unit})`
+      : null;
+
   await db.runAsync(
     `INSERT INTO stock_movements
      (id, company_id, product_id, invoice_id, type, movement_date, qty_in, qty_out, balance_after, unit_cost, batch_no, serial_no, notes, created_at, updated_at, version, sync_status, is_deleted)
@@ -442,7 +523,7 @@ async function applyStockMovement(
     Number(current.purchase_price ?? line.rate),
     line.batch_no ?? null,
     line.serial_no ?? null,
-    reverse ? 'Automatic reversal' : null,
+    reverse ? 'Automatic reversal' : conversionNote,
     now,
     now,
   );
@@ -460,6 +541,34 @@ function stockMovementFor(type: InvoiceType, quantity: number, reverse: boolean)
   const normal = outbound ? { qtyIn: 0, qtyOut: quantity } : { qtyIn: quantity, qtyOut: 0 };
   const reversed = outbound ? { qtyIn: quantity, qtyOut: 0 } : { qtyIn: 0, qtyOut: quantity };
   return reverse ? reversed : normal;
+}
+
+function documentAffectsPartyBalance(type: InvoiceType) {
+  return type === 'sale' || type === 'purchase' || type === 'sale_return' || type === 'purchase_return';
+}
+
+async function applyPartyBalance(
+  db: { runAsync: Function },
+  companyId: string,
+  type: InvoiceType,
+  partyId: string | null | undefined,
+  amount: number,
+  now: string,
+  reverse: boolean,
+) {
+  if (!partyId || !documentAffectsPartyBalance(type) || amount === 0) return;
+  const isCustomer = type === 'sale' || type === 'sale_return';
+  const table = isCustomer ? 'customers' : 'suppliers';
+  const isAddition = type === 'sale' || type === 'purchase';
+  const sign = reverse ? (isAddition ? -1 : 1) : (isAddition ? 1 : -1);
+  const delta = sign * amount;
+  await db.runAsync(
+    `UPDATE ${table} SET current_balance = current_balance + ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
+    delta,
+    now,
+    companyId,
+    partyId,
+  );
 }
 
 async function createOpeningPayment(
@@ -504,6 +613,19 @@ async function createOpeningPayment(
     now,
     now,
   );
+  if (input.partyId) {
+    const isCustomer = input.type === 'sale' || input.type === 'sale_return';
+    const table = isCustomer ? 'customers' : 'suppliers';
+    const isStandard = input.type === 'sale' || input.type === 'purchase';
+    const delta = isStandard ? -amount : amount;
+    await db.runAsync(
+      `UPDATE ${table} SET current_balance = current_balance + ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
+      delta,
+      now,
+      input.companyId,
+      input.partyId,
+    );
+  }
   const signedAmount = direction === 'in' ? amount : -amount;
   await db.runAsync(
     `INSERT INTO cash_transactions

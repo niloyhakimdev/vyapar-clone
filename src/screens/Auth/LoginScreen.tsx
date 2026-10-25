@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Image,
   KeyboardAvoidingView,
@@ -17,6 +18,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { useAuthStore } from '../../store/useAuthStore';
 import { COLORS } from '../../constants/theme';
+import { GoogleSignInModal, GoogleGIcon } from '../../components/GoogleSignInModal';
+import { useGoogleAuth } from '../../services/GoogleAuthService';
 
 const logoSource = require('../../../assets/hisabi-icon.png');
 
@@ -25,15 +28,28 @@ export default function LoginScreen({ navigation }: any) {
   const login = useAuthStore((state) => state.login);
   const isLoading = useAuthStore((state) => state.isLoading);
   const error = useAuthStore((state) => state.error);
+  const { promptAsync, isAuthenticating } = useGoogleAuth();
 
   const [phone, setPhone] = useState('');
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
+  const [googleModalVisible, setGoogleModalVisible] = useState(false);
 
   const toggleLanguage = async () => {
     const newLang = i18n.language === 'en' ? 'bn' : 'en';
     await AsyncStorage.setItem('@app_language', newLang);
     void i18n.changeLanguage(newLang);
+  };
+
+  const handleGoogleLogin = async () => {
+    try {
+      const result = await promptAsync();
+      if (!result || result.type === 'cancel' || result.type === 'dismiss') {
+        return;
+      }
+    } catch {
+      setGoogleModalVisible(true);
+    }
   };
 
   const handleLogin = async () => {
@@ -80,7 +96,31 @@ export default function LoginScreen({ navigation }: any) {
 
           <View style={styles.card}>
             <Text style={styles.cardTitle} allowFontScaling={false}>Welcome back</Text>
-            <Text style={styles.cardSub} allowFontScaling={false}>Login with your local phone number and PIN.</Text>
+            <Text style={styles.cardSub} allowFontScaling={false}>Login with Google or local phone and PIN.</Text>
+
+            <TouchableOpacity
+              style={styles.googleButton}
+              activeOpacity={0.82}
+              onPress={handleGoogleLogin}
+              disabled={isLoading || isAuthenticating}
+            >
+              {isAuthenticating ? (
+                <ActivityIndicator color="#087EA3" size="small" />
+              ) : (
+                <>
+                  <GoogleGIcon size={21} />
+                  <Text style={styles.googleButtonText} allowFontScaling={false}>
+                    {t('auth.continue_with_google')}
+                  </Text>
+                </>
+              )}
+            </TouchableOpacity>
+
+            <View style={styles.dividerWrap}>
+              <View style={styles.dividerLine} />
+              <Text style={styles.dividerText} allowFontScaling={false}>{t('auth.or_divider')}</Text>
+              <View style={styles.dividerLine} />
+            </View>
 
             <AuthInput
               icon="call-outline"
@@ -122,6 +162,11 @@ export default function LoginScreen({ navigation }: any) {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      <GoogleSignInModal
+        visible={googleModalVisible}
+        onClose={() => setGoogleModalVisible(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -205,4 +250,42 @@ const styles = StyleSheet.create({
   footer: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 20 },
   footerText: { color: '#5F7080', fontSize: 13, fontWeight: '800' },
   footerLink: { color: '#087EA3', fontSize: 13, fontWeight: '900' },
+  googleButton: {
+    height: 52,
+    borderRadius: 14,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1.5,
+    borderColor: '#E2E8F0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+    marginBottom: 16,
+    elevation: 2,
+    shadowColor: '#64748B',
+    shadowOpacity: 0.1,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  googleButtonText: {
+    color: '#1E293B',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  dividerWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  dividerLine: {
+    flex: 1,
+    height: 1,
+    backgroundColor: '#E2E8F0',
+  },
+  dividerText: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '800',
+    marginHorizontal: 12,
+  },
 });

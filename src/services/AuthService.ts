@@ -7,7 +7,7 @@ import { clearStoredSession, getStoredSession, saveSession, StoredSession } from
 import { repositories } from '../repositories/Repositories';
 import { DbRow } from '../repositories/BaseRepository';
 import { createId } from '../utils/id';
-import { hashSecret } from '../utils/hash';
+import { hashSecret, legacyHashSecret } from '../utils/hash';
 
 type RegisterInput = {
   businessName: string;
@@ -98,7 +98,23 @@ export async function loginWithPin(pin: string, phone?: string) {
     where: nextPhone ? { phone: nextPhone, pin_hash: hashSecret(nextPin), status: 'active' } : { pin_hash: hashSecret(nextPin), status: 'active' },
     limit: 1,
   });
-  const user = candidates[0];
+  let user = candidates[0];
+  if (!user) {
+    // Check legacy hash for accounts created before sha-256 upgrade
+    const legacyCandidates = await repositories.users.list({
+      where: nextPhone ? { phone: nextPhone, pin_hash: legacyHashSecret(nextPin), status: 'active' } : { pin_hash: legacyHashSecret(nextPin), status: 'active' },
+      limit: 1,
+    });
+    if (legacyCandidates[0]) {
+      user = legacyCandidates[0];
+      // Seamlessly upgrade PIN hash to SHA-256
+      try {
+        await repositories.users.update(user.id, { pin_hash: hashSecret(nextPin), sync_status: 'pending' } as Partial<DbRow>);
+      } catch {
+        // Continue even if update fails
+      }
+    }
+  }
   if (!user) {
     const cloudSession = await tryCloudLogin(nextPin, nextPhone);
     if (!cloudSession) throw new Error('Invalid login credentials.');
@@ -213,4 +229,90 @@ async function hydrateCloudSession(response: CloudAuthResponse, fallback?: Store
 function stringValue(value: unknown) {
   if (value === null || value === undefined) return '';
   return String(value);
+}
+
+export type GoogleUserInput = {
+  email: string;
+  name?: string;
+  photoUrl?: string;
+};
+
+export async function loginWithGoogle(input: GoogleUserInput) {
+  await initializeSqliteDatabase();
+  const email = input.email.trim().toLowerCase();
+  if (!email) throw new Error('Email is required for Google login.');
+  const displayName = input.name?.trim() || email.split('@')[0] || 'User';
+
+  const existingUsers = await repositories.users.list({
+    where: { email, status: 'active' },
+    limit: 1,
+  });
+
+  let user = existingUsers[0];
+  let companyId: string;
+  let businessName: string;
+
+  if (user) {
+    companyId = String(user.company_id);
+    const company = await repositories.companies.findById(companyId);
+    businessName = String(company?.name ?? `${displayName}'s Business`);
+  } else {
+    companyId = createId('company');
+    const userId = createId('user');
+    businessName = `${displayName}'s Business`;
+
+    await repositories.companies.create({
+      id: companyId,
+      company_id: companyId,
+      name: businessName,
+      owner_name: displayName,
+      email,
+      phone: '',
+      sync_status: 'pending',
+    } as Partial<DbRow>);
+
+    user = await repositories.users.create({
+      id: userId,
+      company_id: companyId,
+      name: displayName,
+      email,
+      phone: '',
+      role_id: 'owner',
+      pin_hash: 'google_auth',
+      status: 'active',
+      sync_status: 'pending',
+    } as Partial<DbRow>);
+
+    await repositories.businessProfiles.upsert({
+      id: createId('biz_profile'),
+      company_id: companyId,
+      business_name: businessName,
+      owner_name: displayName,
+      email,
+      phone1: '',
+      logo: input.photoUrl || '',
+      sync_status: 'pending',
+    });
+
+    await repositories.activityLogs.record({
+      companyId,
+      userId,
+      entityType: 'users',
+      entityId: user.id,
+      action: 'google_login',
+      message: `Signed in with Google as ${email}.`,
+    });
+  }
+
+  const session: StoredSession = {
+    token: null,
+    userId: String(user.id),
+    companyId,
+    roleId: 'owner',
+    businessName,
+    phoneNumber: String(user.phone ?? ''),
+  };
+
+  await saveSession(session);
+  return session;
 }

@@ -171,10 +171,20 @@ export async function savePayment(input: PaymentInput) {
     }
 
     if (input.partyId) {
-      const tableName = input.direction === 'in' ? 'customers' : 'suppliers';
+      const customer = (await db.getFirstAsync(
+        'SELECT id FROM customers WHERE company_id = ? AND id = ? AND is_deleted = 0 LIMIT 1',
+        input.companyId,
+        input.partyId,
+      )) as { id?: string } | null;
+      const isCustomer = Boolean(customer?.id);
+      const tableName = isCustomer ? 'customers' : 'suppliers';
+      const balanceDelta = isCustomer
+        ? (input.direction === 'in' ? -input.amount : input.amount)
+        : (input.direction === 'out' ? -input.amount : input.amount);
+
       await db.runAsync(
-        `UPDATE ${tableName} SET current_balance = current_balance - ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
-        input.amount,
+        `UPDATE ${tableName} SET current_balance = current_balance + ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
+        balanceDelta,
         now,
         input.companyId,
         input.partyId,
@@ -226,10 +236,20 @@ export async function deletePayment(companyId: string, id: string) {
     }
 
     if (payment.party_id) {
-      const tableName = payment.direction === 'in' ? 'customers' : 'suppliers';
+      const customer = (await db.getFirstAsync(
+        'SELECT id FROM customers WHERE company_id = ? AND id = ? AND is_deleted = 0 LIMIT 1',
+        companyId,
+        payment.party_id,
+      )) as { id?: string } | null;
+      const isCustomer = Boolean(customer?.id);
+      const tableName = isCustomer ? 'customers' : 'suppliers';
+      const reverseDelta = isCustomer
+        ? (payment.direction === 'in' ? Number(payment.amount ?? 0) : -Number(payment.amount ?? 0))
+        : (payment.direction === 'out' ? Number(payment.amount ?? 0) : -Number(payment.amount ?? 0));
+
       await db.runAsync(
         `UPDATE ${tableName} SET current_balance = current_balance + ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
-        Number(payment.amount ?? 0),
+        reverseDelta,
         now,
         companyId,
         payment.party_id,

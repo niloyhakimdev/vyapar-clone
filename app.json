@@ -2,6 +2,7 @@
   "expo": {
     "name": "Hisabi",
     "slug": "hisabi",
+    "scheme": "hisabi",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/hisabi-icon.png",
@@ -40,7 +41,9 @@
             "photo"
           ]
         }
-      ]
+      ],
+      "expo-web-browser",
+      "@react-native-google-signin/google-signin"
     ]
   }
 }

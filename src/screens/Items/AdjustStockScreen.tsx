@@ -18,12 +18,25 @@ import { COLORS } from '../../constants/theme';
 import { useAuthStore } from '../../store/useAuthStore';
 import { adjustStock } from '../../services/InventoryService';
 import { InventoryProductRow, listProducts, listStockMovements, StockMovementRow } from '../../services/InventoryQueryService';
+import {
+  convertToBaseQuantity,
+  getAvailableProductUnits,
+  getUnitCode,
+} from '../../utils/unitConversion';
 
 type AdjustmentType = 'add' | 'reduce' | 'damage' | 'lost' | 'returned';
 
 const adjustmentTypes: AdjustmentType[] = ['add', 'reduce', 'damage', 'lost', 'returned'];
 
-type StockAdjustItem = { id: string; name: string; sku: string; stock: number; unit: string };
+type StockAdjustItem = {
+  id: string;
+  name: string;
+  sku: string;
+  stock: number;
+  unit: string;
+  secondary_unit?: string | null;
+  conversion_rate?: number | null;
+};
 
 export default function AdjustStockScreen({ navigation, route }: any) {
   const { t } = useTranslation();
@@ -32,6 +45,7 @@ export default function AdjustStockScreen({ navigation, route }: any) {
   const initialItem = mapRouteItem(route?.params?.item);
   const [items, setItems] = useState<StockAdjustItem[]>(initialItem ? [initialItem] : []);
   const [selectedItem, setSelectedItem] = useState<StockAdjustItem | null>(initialItem);
+  const [selectedUnit, setSelectedUnit] = useState<string>(initialItem?.unit ?? 'PCS');
   const [recentMovements, setRecentMovements] = useState<StockMovementRow[]>([]);
   const [adjustmentDate, setAdjustmentDate] = useState(formatInputDate(new Date()));
   const [quantity, setQuantity] = useState('');
@@ -41,10 +55,27 @@ export default function AdjustStockScreen({ navigation, route }: any) {
 
   const quantityNumber = Number(quantity) || 0;
   const isStockIncrease = adjustmentType === 'add' || adjustmentType === 'returned';
+
+  const effectiveQty = useMemo(() => {
+    if (!selectedItem) return quantityNumber;
+    return convertToBaseQuantity(
+      quantityNumber,
+      selectedUnit,
+      selectedItem.unit,
+      selectedItem.secondary_unit,
+      selectedItem.conversion_rate,
+    );
+  }, [quantityNumber, selectedItem, selectedUnit]);
+
   const newStock = useMemo(() => {
-    const next = isStockIncrease ? (selectedItem?.stock ?? 0) + quantityNumber : (selectedItem?.stock ?? 0) - quantityNumber;
+    const next = isStockIncrease ? (selectedItem?.stock ?? 0) + effectiveQty : (selectedItem?.stock ?? 0) - effectiveQty;
     return Math.max(next, 0);
-  }, [isStockIncrease, quantityNumber, selectedItem?.stock]);
+  }, [effectiveQty, isStockIncrease, selectedItem?.stock]);
+
+  const availableUnits = useMemo(() => {
+    if (!selectedItem) return ['PCS'];
+    return getAvailableProductUnits(selectedItem.unit, selectedItem.secondary_unit);
+  }, [selectedItem]);
 
   const actionColor = isStockIncrease ? '#12B886' : '#E05E49';
 
@@ -75,7 +106,9 @@ export default function AdjustStockScreen({ navigation, route }: any) {
   const cycleItem = () => {
     if (!items.length) return;
     const currentIndex = items.findIndex((item) => item.id === selectedItem?.id);
-    setSelectedItem(items[(currentIndex + 1) % items.length]);
+    const nextItem = items[(currentIndex + 1) % items.length];
+    setSelectedItem(nextItem);
+    setSelectedUnit(nextItem.unit);
   };
 
   const saveAdjustment = async () => {
@@ -85,8 +118,17 @@ export default function AdjustStockScreen({ navigation, route }: any) {
         companyId,
         productId: selectedItem.id,
         quantity: quantityNumber,
+        unit: selectedUnit,
         direction: isStockIncrease ? 'in' : 'out',
-        notes: [adjustmentType, reason, details, adjustmentDate].filter(Boolean).join(' | '),
+        notes: [
+          adjustmentType,
+          selectedUnit !== selectedItem.unit ? `${quantityNumber} ${selectedUnit}` : '',
+          reason,
+          details,
+          adjustmentDate,
+        ]
+          .filter(Boolean)
+          .join(' | '),
       });
       if (!result.ok) {
         Alert.alert('Stock adjustment', result.message);
@@ -171,12 +213,44 @@ export default function AdjustStockScreen({ navigation, route }: any) {
             </TouchableOpacity>
           </View>
 
+          {availableUnits.length > 1 ? (
+            <View style={{ flexDirection: 'row', gap: 8, marginHorizontal: 18, marginTop: 14 }}>
+              {availableUnits.map((u) => {
+                const isActive = selectedUnit === u;
+                return (
+                  <TouchableOpacity
+                    key={u}
+                    style={{
+                      paddingHorizontal: 16,
+                      paddingVertical: 8,
+                      borderRadius: 16,
+                      backgroundColor: isActive ? actionColor : '#EAECEF',
+                    }}
+                    activeOpacity={0.8}
+                    onPress={() => setSelectedUnit(u)}
+                  >
+                    <Text
+                      style={{
+                        color: isActive ? COLORS.white : '#4A505A',
+                        fontWeight: '700',
+                        fontSize: 13,
+                      }}
+                      allowFontScaling={false}
+                    >
+                      {u}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          ) : null}
+
           <View style={styles.twoColumnRow}>
             <TextInput
               style={[styles.input, styles.halfInput]}
               value={quantity}
               onChangeText={setQuantity}
-              placeholder={t('inventory_module.adjustment_qty')}
+              placeholder={`${t('inventory_module.adjustment_qty')} (${selectedUnit})`}
               placeholderTextColor="#969BA7"
               keyboardType="numeric"
               allowFontScaling={false}
@@ -259,7 +333,9 @@ const mapProduct = (row: InventoryProductRow): StockAdjustItem => ({
   name: row.name,
   sku: row.sku || row.barcode || '',
   stock: Number(row.current_stock ?? 0),
-  unit: row.unit || 'PCS',
+  unit: row.unit ? getUnitCode(row.unit) : 'PCS',
+  secondary_unit: row.secondary_unit ? getUnitCode(row.secondary_unit) : null,
+  conversion_rate: Number(row.conversion_rate) > 0 ? Number(row.conversion_rate) : 1,
 });
 
 const mapRouteItem = (item: any): StockAdjustItem | null => {
@@ -269,7 +345,9 @@ const mapRouteItem = (item: any): StockAdjustItem | null => {
     name: String(item.name ?? ''),
     sku: String(item.sku ?? item.code ?? ''),
     stock: Number(item.stock ?? item.current_stock ?? 0),
-    unit: String(item.unit ?? 'PCS'),
+    unit: item.unit ? getUnitCode(item.unit) : 'PCS',
+    secondary_unit: item.secondary_unit ? getUnitCode(item.secondary_unit) : null,
+    conversion_rate: Number(item.conversion_rate) > 0 ? Number(item.conversion_rate) : 1,
   };
 };
 

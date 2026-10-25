@@ -691,6 +691,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   setLanguage: async (language) => {
+    try {
+      if (i18n.language !== language) {
+        await i18n.changeLanguage(language);
+      }
+    } catch (e) {
+      console.warn('Failed to change i18n language', e);
+    }
     const current = get().settings;
     await commitSettings(set, { ...current, language });
   },

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -6,13 +6,14 @@ import {
   Platform,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
   TouchableWithoutFeedback,
   View,
 } from 'react-native';
-import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { COLORS } from '../../constants/theme';
@@ -31,6 +32,10 @@ export default function AddPartyScreen({ navigation, route }: any) {
   const initialPartyKind = initialParty?.kind as PartyKind | undefined;
   const companyId = useAuthStore((state) => state.companyId);
 
+  const initialCreditLimitNum = Number(initialParty?.credit_limit ?? initialParty?.creditLimit ?? 0);
+  const [hasCreditLimit, setHasCreditLimit] = useState(initialCreditLimitNum > 0);
+  const [creditLimit, setCreditLimit] = useState(initialCreditLimitNum > 0 ? String(initialCreditLimitNum) : '');
+
   const [name, setName] = useState(initialParty?.name ?? '');
   const [phone, setPhone] = useState(initialParty?.phone ?? '');
   const [openingBalance, setOpeningBalance] = useState(initialParty?.openingBalance ?? '');
@@ -43,6 +48,31 @@ export default function AddPartyScreen({ navigation, route }: any) {
   const [notes, setNotes] = useState(initialParty?.notes ?? '');
   const [moreVisible, setMoreVisible] = useState(false);
   const [deleteVisible, setDeleteVisible] = useState(false);
+
+  useEffect(() => {
+    if (!isEditMode || !initialParty?.id) return;
+    let isMounted = true;
+    const loadDetails = async () => {
+      try {
+        const partyKind = getPartyKind();
+        const repository = partyKind === 'customer' ? repositories.customers : repositories.suppliers;
+        const record = await repository.findById(String(initialParty.id));
+        if (record && isMounted) {
+          const limit = Number(record.credit_limit ?? 0) || 0;
+          if (limit > 0) {
+            setHasCreditLimit(true);
+            setCreditLimit(String(limit));
+          }
+        }
+      } catch (err) {
+        console.warn('Could not load party credit limit:', err);
+      }
+    };
+    loadDetails();
+    return () => {
+      isMounted = false;
+    };
+  }, [isEditMode, initialParty?.id]);
 
   const title = isEditMode ? t('party.edit_party') : t('party.add_new_party');
   const primaryActionText = isEditMode ? t('party.update_party') : t('party.save_party');
@@ -67,7 +97,13 @@ export default function AddPartyScreen({ navigation, route }: any) {
       const entityType = partyKind === 'customer' ? 'customers' : 'suppliers';
       const repository = partyKind === 'customer' ? repositories.customers : repositories.suppliers;
       const balanceAmount = Number.parseFloat(openingBalance) || 0;
-      const signedBalance = balanceType === 'payable' ? -Math.abs(balanceAmount) : Math.abs(balanceAmount);
+      const signedBalance =
+        partyKind === 'supplier'
+          ? (balanceType === 'payable' ? Math.abs(balanceAmount) : -Math.abs(balanceAmount))
+          : (balanceType === 'payable' ? -Math.abs(balanceAmount) : Math.abs(balanceAmount));
+      const existing = isEditMode && initialParty?.id ? await repository.findById(String(initialParty.id)) : null;
+      const operation = existing ? 'update' : 'create';
+      const finalCreditLimit = hasCreditLimit ? Math.max(0, Number.parseFloat(creditLimit) || 0) : 0;
       const payload = {
         company_id: companyId,
         name: name.trim(),
@@ -75,13 +111,12 @@ export default function AddPartyScreen({ navigation, route }: any) {
         email: email.trim() || null,
         address: billingAddress.trim() || null,
         opening_balance: signedBalance,
-        current_balance: signedBalance,
+        current_balance: existing && existing.current_balance !== undefined ? existing.current_balance : signedBalance,
+        credit_limit: finalCreditLimit,
         status: 'active',
         sync_status: 'synced',
       } as Partial<DbRow>;
 
-      const existing = isEditMode && initialParty?.id ? await repository.findById(String(initialParty.id)) : null;
-      const operation = existing ? 'update' : 'create';
       const savedParty = existing ? await repository.update(String(initialParty.id), payload) : await repository.create(payload);
 
       await repositories.activityLogs.record({
@@ -97,6 +132,8 @@ export default function AddPartyScreen({ navigation, route }: any) {
         setPhone('');
         setOpeningBalance('');
         setBalanceType(routePartyKind === 'supplier' ? 'payable' : 'receivable');
+        setHasCreditLimit(false);
+        setCreditLimit('');
         setBillingAddress('');
         setEmail('');
         setNotes('');
@@ -249,17 +286,78 @@ export default function AddPartyScreen({ navigation, route }: any) {
             </View>
           </View>
 
-          <TouchableOpacity
-            style={styles.creditLimitButton}
-            activeOpacity={0.75}
-            onPress={() => Alert.alert('Credit limit', 'Credit limit settings are not enabled yet in this offline build. Party balance and ledger data will still be saved locally.')}
-          >
-            <Text style={styles.creditLimitText} allowFontScaling={false}>{t('party.set_credit_limit')}</Text>
-            <Ionicons name="information-circle-outline" size={18} color="#7A808C" />
-            <View style={styles.crownWrap}>
-              <MaterialCommunityIcons name="crown" size={14} color="#FFFFFF" />
+          {/* Credit Limit Setting (Workable & Unlocked) */}
+          <View style={styles.creditLimitCard}>
+            <View style={styles.creditLimitHeader}>
+              <View style={styles.creditLimitTitleRow}>
+                <View style={styles.creditLimitIconWrap}>
+                  <Ionicons name="speedometer-outline" size={20} color="#0078B8" />
+                </View>
+                <View style={styles.creditLimitInfo}>
+                  <Text style={styles.creditLimitTitle} allowFontScaling={false}>
+                    {t('party.set_credit_limit')}
+                  </Text>
+                  <Text style={styles.creditLimitSubtitle} allowFontScaling={false}>
+                    {t('party.credit_limit_hint')}
+                  </Text>
+                </View>
+                <Switch
+                  value={hasCreditLimit}
+                  onValueChange={(val) => {
+                    setHasCreditLimit(val);
+                    if (!val) setCreditLimit('');
+                  }}
+                  trackColor={{ false: '#D0D5DD', true: '#B9E6FE' }}
+                  thumbColor={hasCreditLimit ? '#0078B8' : '#FFFFFF'}
+                />
+              </View>
             </View>
-          </TouchableOpacity>
+
+            {hasCreditLimit ? (
+              <View style={styles.creditLimitBody}>
+                <View style={styles.creditLimitInputWrap}>
+                  <Text style={styles.currencyPrefix} allowFontScaling={false}>৳</Text>
+                  <TextInput
+                    style={styles.creditLimitInput}
+                    value={creditLimit}
+                    onChangeText={setCreditLimit}
+                    placeholder={t('party.enter_credit_limit')}
+                    placeholderTextColor="#A0A5B0"
+                    keyboardType="numeric"
+                    allowFontScaling={false}
+                  />
+                  {creditLimit ? (
+                    <TouchableOpacity onPress={() => setCreditLimit('')} style={styles.clearBtn} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                      <Ionicons name="close-circle" size={18} color="#98A2B3" />
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+
+                <View style={styles.quickLimitChips}>
+                  {[10000, 25000, 50000, 100000].map((amt) => (
+                    <TouchableOpacity
+                      key={amt}
+                      style={[
+                        styles.quickChip,
+                        creditLimit === String(amt) && styles.quickChipActive,
+                      ]}
+                      onPress={() => setCreditLimit(String(amt))}
+                    >
+                      <Text
+                        style={[
+                          styles.quickChipText,
+                          creditLimit === String(amt) && styles.quickChipTextActive,
+                        ]}
+                        allowFontScaling={false}
+                      >
+                        ৳{amt >= 100000 ? `${amt / 100000}L` : `${amt / 1000}k`}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+            ) : null}
+          </View>
 
           <View style={styles.sectionTitleWrap}>
             <Text style={styles.sectionTitle} allowFontScaling={false}>{t('party.addresses')}</Text>
@@ -523,29 +621,100 @@ const styles = StyleSheet.create({
   inactiveRadioText: {
     color: '#B8BDC6',
   },
-  creditLimitButton: {
+  creditLimitCard: {
     backgroundColor: COLORS.white,
-    height: 64,
     marginTop: 1,
     borderTopWidth: 1,
     borderTopColor: '#EEF1F4',
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+  },
+  creditLimitHeader: {
+    justifyContent: 'center',
+  },
+  creditLimitTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
+    gap: 12,
   },
-  creditLimitText: {
-    color: '#0078B8',
-    fontSize: 15,
-    fontWeight: '800',
-  },
-  crownWrap: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: '#A78BFA',
+  creditLimitIconWrap: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#E8F5FD',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  creditLimitInfo: {
+    flex: 1,
+  },
+  creditLimitTitle: {
+    color: '#1D2939',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  creditLimitSubtitle: {
+    color: '#667085',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  creditLimitBody: {
+    marginTop: 14,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: '#F2F4F7',
+  },
+  creditLimitInputWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 48,
+    borderWidth: 1,
+    borderColor: '#D0D5DD',
+    borderRadius: 8,
+    backgroundColor: '#FAFCFF',
+    paddingHorizontal: 12,
+  },
+  currencyPrefix: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#0078B8',
+    marginRight: 6,
+  },
+  creditLimitInput: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#1D2939',
+    paddingVertical: 0,
+  },
+  clearBtn: {
+    padding: 4,
+  },
+  quickLimitChips: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  quickChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+    backgroundColor: '#F2F4F7',
+    borderWidth: 1,
+    borderColor: '#E4E7EC',
+  },
+  quickChipActive: {
+    backgroundColor: '#E8F5FD',
+    borderColor: '#0078B8',
+  },
+  quickChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#475467',
+  },
+  quickChipTextActive: {
+    color: '#0078B8',
+    fontWeight: '700',
   },
   sectionTitleWrap: {
     height: 64,

@@ -9,7 +9,7 @@ import { BusinessLogo } from '../../components/BusinessIdentity';
 import { useBusinessProfileStore } from '../../store/useBusinessProfileStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { DocumentLineRow, DocumentRow, getDocumentById } from '../../services/DocumentService';
-import { exportAndPrintReport, exportAndShareReport } from '../../services/ActionService';
+import { printDocumentInvoice, shareDocumentInvoice } from '../../services/InvoicePrintService';
 
 type PreviewMode = 'regular' | 'thermal';
 type DeliveryNotePreview = { document: DocumentRow; lines: DocumentLineRow[] };
@@ -57,7 +57,9 @@ export default function DeliveryNotePreviewScreen({ navigation, route }: any) {
           style={styles.headerIcon}
           activeOpacity={0.75}
           onPress={() => {
-            void exportAndPrintReport('sales_reports');
+            if (companyId && note?.id) {
+              void printDocumentInvoice(companyId, note.id);
+            }
           }}
         >
           <Ionicons name="print-outline" size={24} color="#687080" />
@@ -128,7 +130,9 @@ export default function DeliveryNotePreviewScreen({ navigation, route }: any) {
           style={styles.shareFab}
           activeOpacity={0.82}
           onPress={() => {
-            void exportAndShareReport('sales_reports', 'pdf');
+            if (companyId && note?.id) {
+              void shareDocumentInvoice(companyId, note.id);
+            }
           }}
         >
           <Ionicons name="share-social" size={25} color={COLORS.white} />

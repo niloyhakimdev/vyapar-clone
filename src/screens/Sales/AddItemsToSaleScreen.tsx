@@ -21,6 +21,8 @@ import { hasPermission, useSettingsStore } from '../../store/useSettingsStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { InventoryProductRow, listInventoryUnits, listProducts } from '../../services/InventoryQueryService';
 
+import { convertUnitPrice, getAvailableProductUnits, getUnitCode } from '../../utils/unitConversion';
+
 type SaleItemSuggestion = {
   id: string;
   name: string;
@@ -28,6 +30,9 @@ type SaleItemSuggestion = {
   rate: number;
   stock: number;
   unit: string;
+  secondaryUnit?: string;
+  conversionRate?: number;
+  units: string[];
 };
 
 const money = (amount: number) => Number(amount || 0).toFixed(2);
@@ -116,6 +121,17 @@ export default function AddItemsToSaleScreen({ navigation }: any) {
     setTotalAmount(money(nextRate * qty));
   };
 
+  const selectUnit = (rawUnit: string) => {
+    const nextUnit = shortUnit(rawUnit);
+    if (selectedItem?.secondaryUnit && selectedItem?.conversionRate) {
+      const convertedRate = convertUnitPrice(selectedItem.rate, selectedItem.unit, nextUnit, selectedItem.secondaryUnit, selectedItem.conversionRate);
+      setRate(String(convertedRate));
+      setTotalAmount(money(convertedRate * qty));
+    }
+    setUnit(nextUnit);
+    setUnitVisible(false);
+  };
+
   const saveItem = (newAfterSave = false) => {
     if (!hasPermission(settings, 'salesAccess') || !hasPermission(settings, 'createPermission')) {
       Alert.alert('Access restricted', 'Your current role cannot create sales entries.');
@@ -133,7 +149,9 @@ export default function AddItemsToSaleScreen({ navigation }: any) {
           name,
           stock: selectedItem?.stock ?? 0,
           rate: rateValue,
-          units: [unit],
+          units: selectedItem ? selectedItem.units : [unit],
+          secondaryUnit: selectedItem?.secondaryUnit,
+          conversionRate: selectedItem?.conversionRate,
           quantity: qty,
           selectedUnit: unit,
           discount: 0,
@@ -361,10 +379,7 @@ export default function AddItemsToSaleScreen({ navigation }: any) {
                     key={row}
                     style={styles.unitRow}
                     activeOpacity={0.75}
-                    onPress={() => {
-                      setUnit(shortUnit(row));
-                      setUnitVisible(false);
-                    }}
+                    onPress={() => selectUnit(row)}
                   >
                     <Text style={styles.unitRowText} allowFontScaling={false}>{row}</Text>
                   </TouchableOpacity>
@@ -379,13 +394,17 @@ export default function AddItemsToSaleScreen({ navigation }: any) {
 }
 
 function productRowToSuggestion(row: InventoryProductRow): SaleItemSuggestion {
+  const units = getAvailableProductUnits(row.unit, row.secondary_unit);
   return {
     id: String(row.id),
     name: String(row.name ?? ''),
     purchasePrice: Number(row.purchase_price ?? 0),
     rate: Number(row.sale_price ?? 0),
     stock: Number(row.current_stock ?? 0),
-    unit: String(row.unit ?? 'PCS').toUpperCase(),
+    unit: String(units[0] || 'PCS'),
+    secondaryUnit: row.secondary_unit ? getUnitCode(row.secondary_unit) : undefined,
+    conversionRate: row.conversion_rate ? Number(row.conversion_rate) : undefined,
+    units,
   };
 }
 

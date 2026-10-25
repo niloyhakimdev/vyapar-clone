@@ -23,6 +23,8 @@ import { repositories } from '../../repositories/Repositories';
 import type { DbRow } from '../../repositories/BaseRepository';
 import { useAuthStore } from '../../store/useAuthStore';
 
+import { convertUnitPrice, getAvailableProductUnits, getUnitCode } from '../../utils/unitConversion';
+
 type BalanceType = 'receive' | 'pay';
 
 type Customer = {
@@ -39,6 +41,9 @@ type ReturnItem = {
   unit: string;
   saleRate: number;
   discount: number;
+  units?: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
 };
 
 type SoldItem = {
@@ -47,6 +52,8 @@ type SoldItem = {
   stock: number;
   saleRate: number;
   units: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
 };
 
 const paymentTypes = ['cash', 'bkash', 'nagad', 'rocket', 'bank', 'cheque'];
@@ -203,9 +210,12 @@ export default function CreditNoteScreen({ navigation, route }: any) {
           id: item.id,
           name: item.name,
           quantity: 1,
-          unit: item.units[0],
+          unit: item.units[0] || 'PCS',
           saleRate: item.saleRate,
           discount: 0,
+          units: item.units,
+          secondaryUnit: item.secondaryUnit,
+          conversionRate: item.conversionRate,
         },
       ];
     });
@@ -353,9 +363,20 @@ export default function CreditNoteScreen({ navigation, route }: any) {
             keyboardType="numeric"
             allowFontScaling={false}
           />
-          <View style={styles.unitBox}>
+          <TouchableOpacity
+            style={styles.unitBox}
+            activeOpacity={item.units && item.units.length > 1 ? 0.7 : 1}
+            onPress={() => {
+              if (!item.units || item.units.length <= 1) return;
+              const nextUnit = item.unit === item.units[0] ? item.units[1] : item.units[0];
+              const nextRate = item.secondaryUnit && item.conversionRate
+                ? convertUnitPrice(item.saleRate, item.unit, nextUnit, item.secondaryUnit, item.conversionRate)
+                : item.saleRate;
+              updateReturnItem(item.id, { unit: nextUnit, saleRate: nextRate });
+            }}
+          >
             <Text style={styles.unitText} allowFontScaling={false}>{item.unit}</Text>
-          </View>
+          </TouchableOpacity>
           <TextInput
             style={styles.lineInput}
             value={String(item.saleRate)}
@@ -724,7 +745,9 @@ function mapProductRow(row: InventoryProductRow): SoldItem {
     name: row.name || 'Unnamed Item',
     stock: Number(row.current_stock ?? 0),
     saleRate: Number(row.sale_price ?? 0),
-    units: [row.unit || 'PCS'],
+    units: getAvailableProductUnits(row.unit, row.secondary_unit),
+    secondaryUnit: row.secondary_unit ? getUnitCode(row.secondary_unit) : undefined,
+    conversionRate: row.conversion_rate ? Number(row.conversion_rate) : undefined,
   };
 }
 

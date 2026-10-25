@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
-import { Alert, Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Alert, Linking, Modal, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTranslation } from 'react-i18next';
 import HomeScreen from '../screens/Home/HomeScreen';
 import { BusinessLogo, businessDisplayName, businessMeta } from '../components/BusinessIdentity';
 import { COLORS } from '../constants/theme';
 import { useBusinessProfileStore } from '../store/useBusinessProfileStore';
-import { PermissionKey, hasPermission, useSettingsStore } from '../store/useSettingsStore';
+import { PermissionKey, getActiveRole, hasPermission, useSettingsStore } from '../store/useSettingsStore';
 import { useAuthStore } from '../store/useAuthStore';
 
 type IconFamily = 'ion' | 'material';
@@ -31,7 +31,7 @@ type DrawerNavigation = {
 };
 
 const sections: DrawerSection[] = [
-  { key: 'dashboard', icon: 'home-outline', route: 'Business Dashboard' },
+  { key: 'dashboard', icon: 'home-outline', route: 'Home' },
   {
     key: 'parties',
     icon: 'people-outline',
@@ -104,9 +104,9 @@ const sections: DrawerSection[] = [
       { key: 'purchase_report', route: 'PurchaseReport' },
       { key: 'expense_report', route: 'ExpenseReport' },
       { key: 'stock_report', route: 'StockReports' },
-      { key: 'vat_report' },
+      { key: 'vat_report', route: 'TaxSettings' },
       { key: 'cash_flow', route: 'CashflowReport' },
-      { key: 'party_ledger_report' },
+      { key: 'party_ledger_report', route: 'PartyLedger' },
     ],
   },
   {
@@ -168,6 +168,7 @@ const routePermissionMap: Record<string, PermissionKey> = {
   PurchaseReturnList: 'purchaseAccess',
   PurchaseOrderList: 'purchaseAccess',
   ExpenseOverview: 'expenseAccess',
+  BusinessDashboard: 'reportsAccess',
   InventoryItemsList: 'stockAccess',
   AddItem: 'stockAccess',
   InventoryCategories: 'stockAccess',
@@ -205,11 +206,83 @@ function AppDrawerContent({ navigation }: { navigation: DrawerNavigation }) {
   const logout = useAuthStore((state) => state.logout);
   const businessName = businessDisplayName(profile, settings.company.companyName || 'My Business');
   const profileMeta = businessMeta(profile) || settings.company.email || 'Offline account';
+  const activeKeyUser = settings.userRoles.users.find((u) => u.id === settings.userRoles.activeUserId);
+  const activeRole = getActiveRole(settings);
+  const activeRoleName = activeRole?.name || 'Owner';
+  const activeUserName = activeKeyUser?.name || settings.company.ownerName || 'Admin';
+
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [activeKey, setActiveKey] = useState('dashboard');
   const [logoutPromptVisible, setLogoutPromptVisible] = useState(false);
 
   const isRouteRestricted = (route?: string) => !!route && !!routePermissionMap[route] && !hasPermission(settings, routePermissionMap[route]);
+
+  const handleHelpAndSupport = (key: string) => {
+    navigation.closeDrawer();
+    const supportPhone = settings.company.phoneNumber || '+8801700000000';
+    const supportEmail = settings.company.email || 'support@hisabghor.com';
+
+    switch (key) {
+      case 'contact_support':
+        Alert.alert(
+          'Contact Support',
+          `Hotline: ${supportPhone}\nEmail: ${supportEmail}\nSupport hours: 9:00 AM - 10:00 PM (Daily)`,
+          [
+            { text: 'Call Now', onPress: () => Linking.openURL(`tel:${supportPhone}`).catch(() => {}) },
+            { text: 'Email', onPress: () => Linking.openURL(`mailto:${supportEmail}`).catch(() => {}) },
+            { text: 'Close', style: 'cancel' },
+          ]
+        );
+        break;
+      case 'whatsapp_support': {
+        const cleanNumber = supportPhone.replace(/[^0-9]/g, '');
+        const url = `whatsapp://send?phone=${cleanNumber}&text=${encodeURIComponent('Hello HisabGhor Support, I need assistance.')}`;
+        Linking.canOpenURL(url).then((supported) => {
+          if (supported) {
+            Linking.openURL(url);
+          } else {
+            Linking.openURL(`https://wa.me/${cleanNumber}`);
+          }
+        }).catch(() => {
+          Alert.alert('WhatsApp Error', 'Could not open WhatsApp on this device.');
+        });
+        break;
+      }
+      case 'tutorials':
+        Alert.alert(
+          'User Guides & Tutorials',
+          'Video tutorials and step-by-step guides are available in our documentation portal.',
+          [
+            { text: 'Open Guide', onPress: () => Linking.openURL('https://hisabghor.com/guides').catch(() => {}) },
+            { text: 'OK' },
+          ]
+        );
+        break;
+      case 'faq':
+        Alert.alert(
+          'Frequently Asked Questions',
+          '1. How do I backup data? Go to Utilities > Backup & Restore.\n\n2. How do I print invoices? Tap the print icon in the Invoice preview.\n\n3. Can I use offline? Yes, HisabGhor works completely offline.',
+          [{ text: 'Got it' }]
+        );
+        break;
+      case 'privacy_policy':
+        Alert.alert(
+          'Privacy Policy',
+          'HisabGhor respects your privacy. All your business accounting, ledger, and customer data is stored securely on your local device.',
+          [{ text: 'OK' }]
+        );
+        break;
+      case 'terms_conditions':
+        Alert.alert(
+          'Terms & Conditions',
+          'By using HisabGhor, you agree that accounting records and tax compliance are the responsibility of the registered business owner.',
+          [{ text: 'OK' }]
+        );
+        break;
+      default:
+        break;
+    }
+  };
 
   const goToRoute = (key: string, route?: string) => {
     setActiveKey(key);
@@ -218,10 +291,17 @@ function AppDrawerContent({ navigation }: { navigation: DrawerNavigation }) {
       navigation.closeDrawer();
       return;
     }
-    if (route === 'Business Dashboard') {
-      navigation.navigate('Business Dashboard');
+    if (route === 'Home') {
+      navigation.closeDrawer();
+      return;
+    }
+    if (route === 'Business Dashboard' || route === 'BusinessDashboard') {
+      navigation.getParent()?.navigate('BusinessDashboard' as never);
     } else if (route) {
       navigation.getParent()?.navigate(route as never);
+    } else {
+      handleHelpAndSupport(key);
+      return;
     }
     navigation.closeDrawer();
   };
@@ -318,6 +398,12 @@ function AppDrawerContent({ navigation }: { navigation: DrawerNavigation }) {
           <TouchableOpacity activeOpacity={0.76} onPress={openBusinessProfile}>
             <Text style={styles.businessName} numberOfLines={1} allowFontScaling={false}>{businessName}</Text>
             <Text style={styles.emailText} numberOfLines={1} allowFontScaling={false}>{profileMeta}</Text>
+            <View style={styles.roleBadgeContainer}>
+              <View style={styles.roleBadgeDot} />
+              <Text style={styles.roleBadgeText} numberOfLines={1} allowFontScaling={false}>
+                {activeUserName} • {activeRoleName}
+              </Text>
+            </View>
           </TouchableOpacity>
         </View>
       </View>
@@ -475,6 +561,28 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     marginTop: 5,
+  },
+  roleBadgeContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 12,
+    alignSelf: 'flex-start',
+    marginTop: 6,
+  },
+  roleBadgeDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#34D399',
+    marginRight: 5,
+  },
+  roleBadgeText: {
+    color: COLORS.white,
+    fontSize: 11,
+    fontWeight: '800',
   },
   menuScroll: {
     flex: 1,

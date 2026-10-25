@@ -1,7 +1,7 @@
 import 'react-native-gesture-handler'; // Must be at the very top
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { View } from 'react-native';
-import { NavigationContainer } from '@react-navigation/native';
+import { DarkTheme, DefaultTheme, NavigationContainer } from '@react-navigation/native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import './src/i18n'; 
@@ -15,16 +15,29 @@ import PremiumLaunchScreen from './src/components/PremiumLaunchScreen';
 export default function App() {
   useAppBootstrap();
   const isLoggedIn = useAuthStore((state) => state.isLoggedIn);
-  const language = useSettingsStore((state) => state.settings.language);
   const theme = useSettingsStore((state) => state.settings.theme);
   const [launchVisible, setLaunchVisible] = useState(true);
   const effectiveMode = resolveThemeMode(theme.mode);
   const finishLaunch = useCallback(() => setLaunchVisible(false), []);
 
+  const navTheme = useMemo(() => {
+    const base = effectiveMode === 'dark' ? DarkTheme : DefaultTheme;
+    return {
+      ...base,
+      colors: {
+        ...base.colors,
+        primary: theme.primaryColor || '#0A83D8',
+        background: effectiveMode === 'dark' ? '#111827' : '#FFFFFF',
+        card: effectiveMode === 'dark' ? '#1F2937' : '#FFFFFF',
+        text: effectiveMode === 'dark' ? '#F9FAFB' : '#111827',
+      },
+    };
+  }, [effectiveMode, theme.primaryColor]);
+
   return (
     <SafeAreaProvider>
-      <View style={{ flex: 1, backgroundColor: effectiveMode === 'dark' ? '#111827' : '#FFFFFF', direction: language === 'ar' ? 'rtl' : 'ltr' }}>
-        <NavigationContainer key={`${language}-${effectiveMode}-${theme.primaryColor}-${theme.accentColor}`}>
+      <View style={{ flex: 1, backgroundColor: effectiveMode === 'dark' ? '#111827' : '#FFFFFF' }}>
+        <NavigationContainer theme={navTheme}>
           {isLoggedIn ? <AppNavigator /> : <AuthNavigator />}
         </NavigationContainer>
         {launchVisible ? <PremiumLaunchScreen onDone={finishLaunch} /> : null}

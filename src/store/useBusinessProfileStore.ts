@@ -8,6 +8,7 @@ import {
   saveBusinessProfile,
 } from '../services/BusinessProfileService';
 import { useSettingsStore } from './useSettingsStore';
+import { useAuthStore } from './useAuthStore';
 
 type BusinessProfileState = {
   profile: BusinessProfile | null;
@@ -28,7 +29,7 @@ export const useBusinessProfileStore = create<BusinessProfileState>((set, get) =
 
   loadProfile: async (companyIdInput, fallbackInput = {}) => {
     const session = await getStoredSession();
-    const companyId = companyIdInput || session?.companyId;
+    const companyId = companyIdInput || session?.companyId || useAuthStore.getState().companyId;
     if (!companyId) {
       set({ hydrated: true });
       return;
@@ -50,7 +51,7 @@ export const useBusinessProfileStore = create<BusinessProfileState>((set, get) =
 
   saveProfile: async (draft) => {
     const session = await getStoredSession();
-    const companyId = session?.companyId;
+    const companyId = session?.companyId || useAuthStore.getState().companyId;
     if (!companyId) throw new Error('No active company session found.');
     set({ saving: true, error: null });
     try {

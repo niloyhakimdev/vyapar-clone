@@ -10,7 +10,8 @@ import { getDefaultTax, useSettingsStore } from '../../store/useSettingsStore';
 import { useBusinessProfileStore } from '../../store/useBusinessProfileStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { DocumentLineRow, DocumentRow, getDocumentById } from '../../services/DocumentService';
-import { exportAndPrintReport, exportAndShareReport, exportReport, showOfflineOnlyMessage } from '../../services/ActionService';
+import { showOfflineOnlyMessage } from '../../services/ActionService';
+import { printDocumentInvoice, shareDocumentInvoice } from '../../services/InvoicePrintService';
 
 type PreviewMode = 'regular' | 'thermal';
 type PreviewDocument = { document: DocumentRow; lines: DocumentLineRow[] };
@@ -74,8 +75,9 @@ export default function InvoicePreviewScreen({ navigation, route }: any) {
   };
 
   const handlePrint = async () => {
+    if (!companyId || !invoiceId) return;
     try {
-      await exportAndPrintReport('sales_reports');
+      await printDocumentInvoice(companyId, invoiceId);
     } catch (error) {
       console.warn('Print failed', error);
       Alert.alert('Print failed', error instanceof Error ? error.message : 'Please try again.');
@@ -83,8 +85,9 @@ export default function InvoicePreviewScreen({ navigation, route }: any) {
   };
 
   const handleSharePdf = async () => {
+    if (!companyId || !invoiceId) return;
     try {
-      await exportAndShareReport('sales_reports', 'pdf');
+      await shareDocumentInvoice(companyId, invoiceId);
     } catch (error) {
       console.warn('Share failed', error);
       Alert.alert('Share failed', error instanceof Error ? error.message : 'Please try again.');
@@ -92,8 +95,9 @@ export default function InvoicePreviewScreen({ navigation, route }: any) {
   };
 
   const handleExportPdf = async () => {
+    if (!companyId || !invoiceId) return;
     try {
-      await exportReport('sales_reports', 'pdf');
+      await shareDocumentInvoice(companyId, invoiceId);
     } catch (error) {
       console.warn('Export failed', error);
       Alert.alert('Export failed', error instanceof Error ? error.message : 'Please try again.');

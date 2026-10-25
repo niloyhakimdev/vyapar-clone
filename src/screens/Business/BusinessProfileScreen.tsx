@@ -104,8 +104,12 @@ export default function BusinessProfileScreen({ navigation }: any) {
       setMessage('Enter a valid email address.');
       return;
     }
-    await saveProfile(draft);
-    setMessage('Business profile saved.');
+    try {
+      await saveProfile(draft);
+      setMessage('Business profile saved.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Business profile save failed.');
+    }
   };
 
   const uploadLogo = async () => {
@@ -114,17 +118,30 @@ export default function BusinessProfileScreen({ navigation }: any) {
       if (!nextLogo) return;
       const nextDraft = { ...draft, logo: nextLogo };
       setDraft(nextDraft);
-      if (profile?.id) await saveProfile(nextDraft);
-      setMessage('Logo updated.');
+      try {
+        await saveProfile(nextDraft);
+        setMessage('Logo updated.');
+      } catch {
+        setMessage('Logo selected. Click Save to apply.');
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'Logo upload failed.');
     }
   };
 
   const clearLogo = async () => {
-    setDraft((current) => ({ ...current, logo: '' }));
-    if (profile?.id) await removeLogo();
-    setMessage('Logo removed.');
+    const nextDraft = { ...draft, logo: '' };
+    setDraft(nextDraft);
+    try {
+      if (profile?.id) {
+        await removeLogo();
+      } else {
+        await saveProfile(nextDraft);
+      }
+      setMessage('Logo removed.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to remove logo.');
+    }
   };
 
   const uploadSignature = async () => {

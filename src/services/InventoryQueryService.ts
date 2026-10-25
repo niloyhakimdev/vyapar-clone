@@ -11,10 +11,16 @@ export type InventoryProductRow = {
   sku?: string | null;
   barcode?: string | null;
   unit: string;
+  secondary_unit?: string | null;
+  conversion_rate?: number | null;
   sale_price: number;
   purchase_price: number;
   current_stock: number;
+  opening_stock_value?: number;
   low_stock_qty: number;
+  location?: string | null;
+  description?: string | null;
+  image_uri?: string | null;
   status: string;
   category_id?: string | null;
   category_name?: string | null;
@@ -68,8 +74,9 @@ export async function listProducts(companyId: string, search = '') {
     : [companyId];
   return queryAll<InventoryProductRow>(
     `SELECT
-       p.id, p.name, p.sku, p.barcode, p.unit, p.sale_price, p.purchase_price,
-       p.current_stock, p.low_stock_qty, p.status, p.category_id, pc.name as category_name,
+       p.id, p.name, p.sku, p.barcode, p.unit, p.secondary_unit, p.conversion_rate,
+       p.sale_price, p.purchase_price, p.current_stock, p.opening_stock_value,
+       p.low_stock_qty, p.location, p.description, p.image_uri, p.status, p.category_id, pc.name as category_name,
        (p.current_stock * p.purchase_price) as stock_value
      FROM products p
      LEFT JOIN product_categories pc ON pc.id = p.category_id AND pc.is_deleted = 0
@@ -82,8 +89,9 @@ export async function listProducts(companyId: string, search = '') {
 export async function getProductDetails(companyId: string, productId: string) {
   const product = await queryFirst<InventoryProductRow>(
     `SELECT
-       p.id, p.name, p.sku, p.barcode, p.unit, p.sale_price, p.purchase_price,
-       p.current_stock, p.low_stock_qty, p.status, p.category_id, pc.name as category_name,
+       p.id, p.name, p.sku, p.barcode, p.unit, p.secondary_unit, p.conversion_rate,
+       p.sale_price, p.purchase_price, p.current_stock, p.opening_stock_value,
+       p.low_stock_qty, p.location, p.description, p.image_uri, p.status, p.category_id, pc.name as category_name,
        (p.current_stock * p.purchase_price) as stock_value
      FROM products p
      LEFT JOIN product_categories pc ON pc.id = p.category_id AND pc.is_deleted = 0
@@ -187,8 +195,9 @@ export async function saveInventoryUnit(companyId: string, input: SavedInventory
 export async function listLowStockProducts(companyId: string) {
   return queryAll<InventoryProductRow>(
     `SELECT
-       p.id, p.name, p.sku, p.barcode, p.unit, p.sale_price, p.purchase_price,
-       p.current_stock, p.low_stock_qty, p.status, p.category_id, pc.name as category_name,
+       p.id, p.name, p.sku, p.barcode, p.unit, p.secondary_unit, p.conversion_rate,
+       p.sale_price, p.purchase_price, p.current_stock, p.opening_stock_value,
+       p.low_stock_qty, p.location, p.description, p.status, p.category_id, pc.name as category_name,
        (p.current_stock * p.purchase_price) as stock_value
      FROM products p
      LEFT JOIN product_categories pc ON pc.id = p.category_id AND pc.is_deleted = 0

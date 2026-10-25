@@ -23,6 +23,11 @@ import type { DbRow } from '../../repositories/BaseRepository';
 import { InventoryProductRow, listProducts } from '../../services/InventoryQueryService';
 import { saveDocument } from '../../services/DocumentService';
 import { exportAndPrintReport, exportAndShareReport, exportReport, showOfflineOnlyMessage } from '../../services/ActionService';
+import {
+  convertUnitPrice,
+  getAvailableProductUnits,
+  getUnitCode,
+} from '../../utils/unitConversion';
 
 type Supplier = {
   id: string;
@@ -36,6 +41,10 @@ type PickerItem = {
   name: string;
   stock: number;
   rate: number;
+  baseRate?: number;
+  unit?: string;
+  secondaryUnit?: string | null;
+  conversionRate?: number;
   units: string[];
   category: string;
 };
@@ -75,14 +84,24 @@ const mapSupplierRow = (row: DbRow): Supplier => ({
   balance: Number(row.current_balance ?? row.opening_balance ?? 0),
 });
 
-const mapProductRow = (row: InventoryProductRow): PickerItem => ({
-  id: row.id,
-  name: row.name,
-  stock: Number(row.current_stock ?? 0),
-  rate: Number(row.purchase_price ?? row.sale_price ?? 0),
-  units: [row.unit || 'PCS'],
-  category: 'all',
-});
+const mapProductRow = (row: InventoryProductRow): PickerItem => {
+  const pUnit = row.unit ? getUnitCode(row.unit) : 'PCS';
+  const sUnit = row.secondary_unit ? getUnitCode(row.secondary_unit) : null;
+  const rate = Number(row.purchase_price ?? row.sale_price ?? 0);
+  const units = getAvailableProductUnits(pUnit, sUnit);
+  return {
+    id: row.id,
+    name: row.name,
+    stock: Number(row.current_stock ?? 0),
+    rate,
+    baseRate: rate,
+    unit: pUnit,
+    secondaryUnit: sUnit,
+    conversionRate: Number(row.conversion_rate) > 0 ? Number(row.conversion_rate) : 1,
+    units,
+    category: 'all',
+  };
+};
 
 const mergeSuppliers = (priority: Supplier[], rows: Supplier[]) => {
   const seen = new Set<string>();
@@ -403,11 +422,38 @@ export default function PurchaseScreen({ navigation, route }: any) {
           </View>
 
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.unitScroll}>
-            {item.units.map((unit) => (
-              <TouchableOpacity key={unit} style={[styles.unitChip, item.selectedUnit === unit && styles.unitChipActive]} activeOpacity={0.75} onPress={() => updatePurchaseItem(item.id, { selectedUnit: unit })}>
-                <Text style={[styles.unitChipText, item.selectedUnit === unit && styles.unitChipTextActive]} allowFontScaling={false}>{unit}</Text>
-              </TouchableOpacity>
-            ))}
+            {item.units.map((unit) => {
+              const isActive = item.selectedUnit === unit;
+              return (
+                <TouchableOpacity
+                  key={unit}
+                  style={[styles.unitChip, isActive && styles.unitChipActive]}
+                  activeOpacity={0.75}
+                  onPress={() => {
+                    if (item.selectedUnit === unit) return;
+                    const baseRate = item.baseRate ?? item.rate;
+                    const newRate = convertUnitPrice(
+                      baseRate,
+                      unit,
+                      item.unit || item.units[0],
+                      item.secondaryUnit,
+                      item.conversionRate,
+                    );
+                    updatePurchaseItem(item.id, {
+                      selectedUnit: unit,
+                      rate: newRate,
+                    });
+                  }}
+                >
+                  <Text
+                    style={[styles.unitChipText, isActive && styles.unitChipTextActive]}
+                    allowFontScaling={false}
+                  >
+                    {unit}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
           </ScrollView>
         </View>
 

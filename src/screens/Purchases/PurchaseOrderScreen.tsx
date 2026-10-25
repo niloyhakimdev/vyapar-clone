@@ -23,6 +23,8 @@ import { repositories } from '../../repositories/Repositories';
 import type { DbRow } from '../../repositories/BaseRepository';
 import { useAuthStore } from '../../store/useAuthStore';
 
+import { convertUnitPrice, getAvailableProductUnits, getUnitCode } from '../../utils/unitConversion';
+
 type Supplier = {
   id: string;
   name: string;
@@ -36,6 +38,8 @@ type PickerItem = {
   stock: number;
   rate: number;
   units: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
   category: string;
 };
 
@@ -345,7 +349,17 @@ export default function PurchaseOrderScreen({ navigation, route }: any) {
 
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.unitScroll}>
             {item.units.map((unit) => (
-              <TouchableOpacity key={unit} style={[styles.unitChip, item.selectedUnit === unit && styles.unitChipActive]} activeOpacity={0.75} onPress={() => updateOrderItem(item.id, { selectedUnit: unit })}>
+              <TouchableOpacity
+                key={unit}
+                style={[styles.unitChip, item.selectedUnit === unit && styles.unitChipActive]}
+                activeOpacity={0.75}
+                onPress={() => {
+                  const nextRate = item.secondaryUnit && item.conversionRate
+                    ? convertUnitPrice(item.rate, item.selectedUnit, unit, item.secondaryUnit, item.conversionRate)
+                    : item.rate;
+                  updateOrderItem(item.id, { selectedUnit: unit, rate: nextRate });
+                }}
+              >
                 <Text style={[styles.unitChipText, item.selectedUnit === unit && styles.unitChipTextActive]} allowFontScaling={false}>{unit}</Text>
               </TouchableOpacity>
             ))}
@@ -649,7 +663,9 @@ function mapProductRow(row: InventoryProductRow): PickerItem {
     name: row.name || 'Unnamed Item',
     stock: Number(row.current_stock ?? 0),
     rate: Number(row.purchase_price ?? 0),
-    units: [row.unit || 'PCS'],
+    units: getAvailableProductUnits(row.unit, row.secondary_unit),
+    secondaryUnit: row.secondary_unit ? getUnitCode(row.secondary_unit) : undefined,
+    conversionRate: row.conversion_rate ? Number(row.conversion_rate) : undefined,
     category: (row.category_name || 'uncategorized').toLowerCase(),
   };
 }

@@ -13,6 +13,7 @@ export type PartyModuleRecord = {
   lastTransactionDate: string;
   lastPurchaseDate?: string;
   active: boolean;
+  creditLimit?: number;
 };
 
 export type StatementRecord = {

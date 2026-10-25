@@ -1,4 +1,4 @@
-import { queryAll, queryFirst } from '../database/sqlite';
+import { execute, queryAll, queryFirst } from '../database/sqlite';
 import { InvoiceType } from '../types/domain';
 
 export type DateRangeFilter = {
@@ -26,8 +26,12 @@ export type RecentTransactionRow = {
   party_name?: string | null;
   date: string;
   amount: number;
+  paid_amount?: number | null;
+  balance_due?: number | null;
   direction?: 'in' | 'out' | null;
   status?: string | null;
+  method?: string | null;
+  created_at?: string | null;
 };
 
 export async function getDashboardSummary(companyId: string): Promise<DashboardSummary> {
@@ -88,10 +92,14 @@ export async function listRecentTransactions(
        COALESCE(c.name, s.name) as party_name,
        i.invoice_date as date,
        i.total as amount,
+       i.paid_amount as paid_amount,
+       i.balance_due as balance_due,
        CASE WHEN i.type IN ('sale', 'purchase_return') THEN 'in'
             WHEN i.type IN ('purchase', 'sale_return') THEN 'out'
             ELSE NULL END as direction,
-       i.status as status
+       i.payment_status as status,
+       NULL as method,
+       i.created_at as created_at
      FROM invoices i
      LEFT JOIN customers c ON c.id = i.party_id AND c.company_id = i.company_id AND c.is_deleted = 0
      LEFT JOIN suppliers s ON s.id = i.party_id AND s.company_id = i.company_id AND s.is_deleted = 0
@@ -105,12 +113,18 @@ export async function listRecentTransactions(
        COALESCE(c.name, s.name) as party_name,
        p.payment_date as date,
        p.amount as amount,
+       p.amount as paid_amount,
+       0 as balance_due,
        p.direction as direction,
-       NULL as status
+       'paid' as status,
+       p.method as method,
+       p.created_at as created_at
      FROM payments p
      LEFT JOIN customers c ON c.id = p.party_id AND c.company_id = p.company_id AND c.is_deleted = 0
      LEFT JOIN suppliers s ON s.id = p.party_id AND s.company_id = p.company_id AND s.is_deleted = 0
      WHERE p.company_id = ? AND p.is_deleted = 0
+       AND (p.invoice_id IS NULL OR p.invoice_id = '')
+       AND (p.notes != 'Opening payment' OR p.notes IS NULL)
      UNION ALL
      SELECT
        e.id,
@@ -120,12 +134,16 @@ export async function listRecentTransactions(
        ec.name as party_name,
        e.expense_date as date,
        e.amount as amount,
+       e.amount as paid_amount,
+       0 as balance_due,
        'out' as direction,
-       NULL as status
+       'paid' as status,
+       e.payment_method as method,
+       e.created_at as created_at
      FROM expenses e
      LEFT JOIN expense_categories ec ON ec.id = e.category_id AND ec.company_id = e.company_id AND ec.is_deleted = 0
      WHERE e.company_id = ? AND e.is_deleted = 0
-     ORDER BY date DESC
+     ORDER BY date DESC, created_at DESC
      LIMIT 200`,
     [companyId, companyId, companyId],
   );
@@ -236,14 +254,18 @@ export async function getPartyLedger(companyId: string, partyId: string) {
        COALESCE(c.name, s.name) as party_name,
        i.invoice_date as date,
        i.total as amount,
+       i.paid_amount as paid_amount,
+       i.balance_due as balance_due,
        CASE WHEN i.type IN ('sale', 'purchase_return') THEN 'in'
             WHEN i.type IN ('purchase', 'sale_return') THEN 'out'
             ELSE NULL END as direction,
-       i.status as status
+       i.payment_status as status,
+       NULL as method,
+       i.created_at as created_at
      FROM invoices i
      LEFT JOIN customers c ON c.id = i.party_id AND c.company_id = i.company_id AND c.is_deleted = 0
      LEFT JOIN suppliers s ON s.id = i.party_id AND s.company_id = i.company_id AND s.is_deleted = 0
-     WHERE i.company_id = ? AND i.party_id = ? AND i.is_deleted = 0
+     WHERE i.company_id = ? AND i.party_id = ? AND i.is_deleted = 0 AND i.status != 'cancelled'
      UNION ALL
      SELECT
        p.id,
@@ -253,15 +275,143 @@ export async function getPartyLedger(companyId: string, partyId: string) {
        COALESCE(c.name, s.name) as party_name,
        p.payment_date as date,
        p.amount as amount,
+       p.amount as paid_amount,
+       0 as balance_due,
        p.direction as direction,
-       NULL as status
+       'paid' as status,
+       p.method as method,
+       p.created_at as created_at
      FROM payments p
      LEFT JOIN customers c ON c.id = p.party_id AND c.company_id = p.company_id AND c.is_deleted = 0
      LEFT JOIN suppliers s ON s.id = p.party_id AND s.company_id = p.company_id AND s.is_deleted = 0
      WHERE p.company_id = ? AND p.party_id = ? AND p.is_deleted = 0
-     ORDER BY date DESC`,
+       AND (p.invoice_id IS NULL OR p.invoice_id = '')
+       AND (p.notes != 'Opening payment' OR p.notes IS NULL)
+     ORDER BY date DESC, created_at DESC`,
     [companyId, partyId, companyId, partyId],
   );
+}
+
+export function calculatePartyLedgerEntry(
+  row: RecentTransactionRow,
+  kind: 'customer' | 'supplier',
+) {
+  const amount = Number(row.amount ?? 0);
+  const paid = Number(row.paid_amount ?? 0);
+  const netDue =
+    row.balance_due !== undefined && row.balance_due !== null
+      ? Number(row.balance_due)
+      : Math.max(0, amount - paid);
+
+  let debit = 0;
+  let credit = 0;
+  let delta = 0;
+
+  if (kind === 'supplier') {
+    // Supplier: We owe them (Payable)
+    if (row.kind === 'payment') {
+      if (row.direction === 'out' || row.type === 'out' || row.type === 'payment_out') {
+        // Payment Out: We paid supplier -> reduces payable
+        debit = amount;
+        delta = -amount;
+      } else {
+        // Payment In: Supplier refund -> increases payable
+        credit = amount;
+        delta = amount;
+      }
+    } else {
+      // Invoices
+      if (row.type === 'purchase') {
+        // Purchase: Increases payable by net unpaid balance
+        credit = amount;
+        debit = paid;
+        delta = netDue;
+      } else if (row.type === 'purchase_return') {
+        // Purchase Return: Decreases payable
+        debit = amount;
+        credit = paid;
+        delta = -netDue;
+      } else {
+        credit = amount;
+        delta = netDue;
+      }
+    }
+  } else {
+    // Customer: Customer owes us (Receivable)
+    if (row.kind === 'payment') {
+      if (row.direction === 'in' || row.type === 'in' || row.type === 'payment_in') {
+        // Payment In: Customer paid us -> reduces receivable
+        credit = amount;
+        delta = -amount;
+      } else {
+        // Payment Out: Refund to customer -> increases receivable
+        debit = amount;
+        delta = amount;
+      }
+    } else {
+      // Invoices
+      if (row.type === 'sale') {
+        // Sale: Increases receivable by net unpaid balance
+        debit = amount;
+        credit = paid;
+        delta = netDue;
+      } else if (row.type === 'sale_return') {
+        // Sale Return: Decreases receivable
+        credit = amount;
+        debit = paid;
+        delta = -netDue;
+      } else {
+        debit = amount;
+        delta = netDue;
+      }
+    }
+  }
+
+  return { debit, credit, delta };
+}
+
+export async function reconcilePartyBalance(companyId: string, partyId: string) {
+  const customer = await queryFirst<{ id: string; opening_balance: number; current_balance: number }>(
+    'SELECT id, opening_balance, current_balance FROM customers WHERE company_id = ? AND id = ? AND is_deleted = 0 LIMIT 1',
+    [companyId, partyId],
+  );
+
+  const supplier = !customer
+    ? await queryFirst<{ id: string; opening_balance: number; current_balance: number }>(
+        'SELECT id, opening_balance, current_balance FROM suppliers WHERE company_id = ? AND id = ? AND is_deleted = 0 LIMIT 1',
+        [companyId, partyId],
+      )
+    : null;
+
+  if (!customer && !supplier) return null;
+
+  const isCustomer = Boolean(customer);
+  const partyRecord = customer || supplier!;
+  const kind: 'customer' | 'supplier' = isCustomer ? 'customer' : 'supplier';
+  const table = isCustomer ? 'customers' : 'suppliers';
+  const openingBalance = Number(partyRecord.opening_balance ?? 0);
+
+  const ledgerRows = await getPartyLedger(companyId, partyId);
+  const chronological = [...ledgerRows].reverse();
+  let expectedBalance = openingBalance;
+  for (const row of chronological) {
+    const { delta } = calculatePartyLedgerEntry(row, kind);
+    expectedBalance += delta;
+  }
+
+  if (Math.abs(Number(partyRecord.current_balance) - expectedBalance) > 0.001) {
+    const now = new Date().toISOString();
+    await execute(
+      `UPDATE ${table} SET current_balance = ?, updated_at = ?, version = version + 1 WHERE company_id = ? AND id = ?`,
+      [expectedBalance, now, companyId, partyId],
+    );
+  }
+
+  return {
+    kind,
+    openingBalance,
+    currentBalance: expectedBalance,
+  };
 }
 
 function totalForInvoice(companyId: string, type: InvoiceType, filters: DateRangeFilter) {

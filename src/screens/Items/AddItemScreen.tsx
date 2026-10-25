@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -13,6 +14,8 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as ImagePicker from 'expo-image-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { COLORS } from '../../constants/theme';
@@ -21,6 +24,33 @@ import { DbRow } from '../../repositories/BaseRepository';
 import { repositories } from '../../repositories/Repositories';
 import { createProduct } from '../../services/InventoryService';
 import { useAuthStore } from '../../store/useAuthStore';
+import { listInventoryUnits, saveInventoryUnit } from '../../services/InventoryQueryService';
+
+const itemImagesDir = `${FileSystem.documentDirectory ?? FileSystem.cacheDirectory ?? ''}item-images/`;
+
+async function persistItemImage(sourceUri: string): Promise<string> {
+  try {
+    if (itemImagesDir) {
+      await FileSystem.makeDirectoryAsync(itemImagesDir, { intermediates: true }).catch(() => undefined);
+      const filename = `item_${Date.now()}_${Math.floor(Math.random() * 10000)}.jpg`;
+      const dest = `${itemImagesDir}${filename}`;
+      await FileSystem.copyAsync({ from: sourceUri, to: dest });
+      return dest;
+    }
+  } catch (error) {
+    console.warn('Failed to copy item image, using original URI', error);
+  }
+  return sourceUri;
+}
+import {
+  formatUnitConversion,
+  getUnitCode,
+  getUnitKey,
+  STANDARD_UNITS,
+  UnitDefinition,
+  UnitKey,
+  UNIT_KEY_TO_CODE,
+} from '../../utils/unitConversion';
 
 type ItemMode = 'product' | 'service';
 type EntryTab = 'pricing' | 'stock';
@@ -54,54 +84,278 @@ const categoryKeys: CategoryKey[] = [
 
 export default function AddItemScreen({ navigation, route }: any) {
   const { t } = useTranslation();
-  const isEditMode = route?.params?.mode === 'edit';
+  // Persistent edit mode tracking so it's NEVER lost across renders or param updates
+  const isEditRef = useRef(route?.params?.mode === 'edit' || Boolean(route?.params?.item?.id));
+  const editItemIdRef = useRef<string | null>(route?.params?.item?.id ? String(route?.params?.item?.id) : null);
+  const isEditMode = isEditRef.current;
   const initialItem = route?.params?.item;
   const companyId = useAuthStore((state) => state.companyId);
+
+  const initialPrimary = initialItem?.unit ? getUnitCode(initialItem.unit) : 'PCS';
+  const initialSecondary =
+    initialItem?.secondary_unit || initialItem?.secondaryUnit
+      ? getUnitCode(initialItem.secondary_unit || initialItem.secondaryUnit)
+      : null;
+  const initialRate =
+    initialItem?.conversion_rate != null || initialItem?.conversionRate != null
+      ? String(initialItem.conversion_rate ?? initialItem.conversionRate)
+      : '1';
 
   const [itemMode, setItemMode] = useState<ItemMode>('product');
   const [activeTab, setActiveTab] = useState<EntryTab>('pricing');
   const [itemName, setItemName] = useState(initialItem?.name ?? '');
-  const [unitLabel, setUnitLabel] = useState(initialItem?.unit ?? '');
-  const [selectedUnit, setSelectedUnit] = useState<any>(initialItem?.selectedUnit ?? null);
+  const [unitLabel, setUnitLabel] = useState(initialPrimary);
+  const [selectedUnit, setSelectedUnit] = useState<any>(() => {
+    if (initialItem?.selectedUnit) return initialItem.selectedUnit;
+    if (initialItem?.unit) {
+      return {
+        primaryUnit: getUnitKey(initialPrimary),
+        secondaryUnit: initialSecondary ? getUnitKey(initialSecondary) : null,
+        conversionRate: initialRate,
+        primaryCode: initialPrimary,
+        secondaryCode: initialSecondary,
+        label: formatUnitConversion(initialPrimary, initialSecondary, initialRate),
+      };
+    }
+    return {
+      primaryUnit: 'piece' as UnitKey,
+      secondaryUnit: null,
+      conversionRate: '1',
+      primaryCode: 'PCS',
+      secondaryCode: null,
+      label: 'PCS',
+    };
+  });
   const [itemCode, setItemCode] = useState(initialItem?.code ?? initialItem?.sku ?? '');
   const [barcode, setBarcode] = useState(initialItem?.barcode ?? '');
-  const [selectedCategory, setSelectedCategory] = useState<CategoryKey | null>(initialItem?.categoryKey ?? null);
-  const [categoryDraft, setCategoryDraft] = useState<CategoryKey | null>(initialItem?.categoryKey ?? null);
+  const [selectedCategory, setSelectedCategory] = useState<CategoryKey | null>(() => {
+    if (initialItem?.categoryKey) return initialItem.categoryKey;
+    if (initialItem?.category_name || initialItem?.category) {
+      const match = categoryKeys.find(
+        (key) => key.toLowerCase() === String(initialItem.category_name || initialItem.category).toLowerCase(),
+      );
+      if (match) return match;
+    }
+    return null;
+  });
+  const [categoryDraft, setCategoryDraft] = useState<CategoryKey | null>(selectedCategory);
   const [categorySearch, setCategorySearch] = useState('');
   const [categoryVisible, setCategoryVisible] = useState(false);
-  const [salePrice, setSalePrice] = useState(initialItem?.salePrice ? String(initialItem.salePrice) : '');
-  const [purchasePrice, setPurchasePrice] = useState(initialItem?.purchasePrice ? String(initialItem.purchasePrice) : '');
+  const [salePrice, setSalePrice] = useState(
+    initialItem?.salePrice != null
+      ? String(initialItem.salePrice)
+      : initialItem?.sale_price != null
+      ? String(initialItem.sale_price)
+      : '',
+  );
+  const [purchasePrice, setPurchasePrice] = useState(
+    initialItem?.purchasePrice != null
+      ? String(initialItem.purchasePrice)
+      : initialItem?.purchase_price != null
+      ? String(initialItem.purchase_price)
+      : '',
+  );
   const [wholesalePrice, setWholesalePrice] = useState('');
   const [taxPercent, setTaxPercent] = useState('');
-  const [openingStock, setOpeningStock] = useState(initialItem?.stock ? String(initialItem.stock) : '');
+  const [openingStock, setOpeningStock] = useState(
+    initialItem?.stock != null
+      ? String(initialItem.stock)
+      : initialItem?.current_stock != null
+      ? String(initialItem.current_stock)
+      : '',
+  );
   const [stockDate] = useState('16/05/2026');
-  const [stockValue, setStockValue] = useState('');
-  const [minimumStock, setMinimumStock] = useState('');
-  const [location, setLocation] = useState('');
-  const [description, setDescription] = useState('');
+  const [stockValue, setStockValue] = useState(() => {
+    if (initialItem?.opening_stock_value != null && Number(initialItem.opening_stock_value) > 0) {
+      return String(initialItem.opening_stock_value);
+    }
+    const s = Number(initialItem?.stock ?? initialItem?.current_stock ?? 0);
+    const p = Number(initialItem?.purchasePrice ?? initialItem?.purchase_price ?? 0);
+    if (s > 0 && p > 0) return (s * p).toFixed(2);
+    return '';
+  });
+  const [minimumStock, setMinimumStock] = useState(() => {
+    const min = initialItem?.low_stock_qty ?? initialItem?.lowStockQty;
+    return min != null && Number(min) > 0 ? String(min) : '';
+  });
+  const [location, setLocation] = useState(initialItem?.location ?? '');
+  const [description, setDescription] = useState(initialItem?.description ?? '');
+  const [imageUri, setImageUri] = useState<string | null>(initialItem?.image_uri || initialItem?.imageUri || null);
+  const [cameraModalVisible, setCameraModalVisible] = useState(false);
+  const [settingsVisible, setSettingsVisible] = useState(false);
   const [trackInventory, setTrackInventory] = useState(true);
   const [wholesaleEnabled, setWholesaleEnabled] = useState(false);
   const [taxEnabled, setTaxEnabled] = useState(false);
 
+  // In-Screen Unit Selection Modal States
+  const [unitModalVisible, setUnitModalVisible] = useState(false);
+  const [modalPrimaryUnit, setModalPrimaryUnit] = useState<string>(() => initialPrimary);
+  const [modalSecondaryUnit, setModalSecondaryUnit] = useState<string | null>(() => initialSecondary);
+  const [modalConversionRate, setModalConversionRate] = useState<string>(() =>
+    initialRate && parseFloat(initialRate) > 1 ? initialRate : '',
+  );
+  const [modalUnitTarget, setModalUnitTarget] = useState<'primary' | 'secondary'>('primary');
+  const [unitSearch, setUnitSearch] = useState('');
+  const [customUnits, setCustomUnits] = useState<{ code: string; name: string; display: string }[]>([]);
+  const [addCustomVisible, setAddCustomVisible] = useState(false);
+  const [customUnitName, setCustomUnitName] = useState('');
+  const [customUnitCode, setCustomUnitCode] = useState('');
+
+  // Load custom units from database if any
   useEffect(() => {
-    const selectedUnit = route?.params?.selectedUnit;
-    if (selectedUnit?.label) {
-      setUnitLabel(selectedUnit.label);
-      setSelectedUnit(selectedUnit);
+    if (!companyId) return;
+    listInventoryUnits(companyId)
+      .then((rows) => {
+        const customRows = (rows || []).filter(
+          (r) => r && r.unit && !STANDARD_UNITS.some((u) => u.code === String(r.unit).trim().toUpperCase()),
+        );
+        if (customRows.length > 0) {
+          setCustomUnits(
+            customRows.map((r) => {
+              const code = String(r.unit || '').trim().toUpperCase();
+              const name = String(r.name || code).trim();
+              return {
+                code,
+                name,
+                display: `${name.toUpperCase()} ( ${code} )`,
+              };
+            }),
+          );
+        }
+      })
+      .catch((err) => console.warn('Failed to load inventory units', err));
+  }, [companyId]);
+
+  const allAvailableUnits = useMemo(() => {
+    const list: { key?: string; code: string; name: string; display: string; isCustom?: boolean }[] = [
+      ...STANDARD_UNITS.map((u) => ({
+        key: u.key,
+        code: u.code,
+        name: t(`item.units.${u.key}`, u.display),
+        display: u.display,
+      })),
+      ...customUnits.map((u) => ({
+        key: undefined,
+        code: u.code,
+        name: u.name,
+        display: u.display,
+        isCustom: true,
+      })),
+    ];
+    const q = unitSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (u) =>
+        String(u.display || '').toLowerCase().includes(q) ||
+        String(u.code || '').toLowerCase().includes(q) ||
+        String(u.name || '').toLowerCase().includes(q),
+    );
+  }, [customUnits, unitSearch, t]);
+
+  const openUnitModal = () => {
+    const p =
+      selectedUnit?.primaryCode ||
+      (selectedUnit?.primaryUnit ? getUnitCode(selectedUnit.primaryUnit) : getUnitCode(unitLabel || 'PCS'));
+    const s =
+      selectedUnit?.secondaryCode ||
+      (selectedUnit?.secondaryUnit ? getUnitCode(selectedUnit.secondaryUnit) : null);
+    const r =
+      selectedUnit?.conversionRate && parseFloat(selectedUnit.conversionRate) > 1
+        ? String(selectedUnit.conversionRate)
+        : '';
+    setModalPrimaryUnit(p);
+    setModalSecondaryUnit(s);
+    setModalConversionRate(r);
+    setModalUnitTarget('primary');
+    setUnitSearch('');
+    setAddCustomVisible(false);
+    setUnitModalVisible(true);
+  };
+
+  const applyUnitSelection = () => {
+    if (!modalPrimaryUnit) {
+      Alert.alert(t('item.validation_title'), t('item.primary_unit'));
+      return;
+    }
+    const pCode = getUnitCode(modalPrimaryUnit);
+    const sCode = modalSecondaryUnit && modalSecondaryUnit !== modalPrimaryUnit ? getUnitCode(modalSecondaryUnit) : null;
+    let rateNum = parseFloat(modalConversionRate) || 1;
+
+    if (sCode && (!modalConversionRate || rateNum <= 0)) {
+      Alert.alert(t('item.validation_title'), 'Please enter a valid conversion rate greater than 0.');
+      return;
+    }
+
+    let summary = pCode;
+    if (sCode && rateNum > 0) {
+      summary = `${pCode} (1 ${pCode} = ${rateNum} ${sCode})`;
+    }
+
+    const nextUnitObj = {
+      primaryUnit: getUnitKey(pCode),
+      secondaryUnit: sCode ? getUnitKey(sCode) : null,
+      conversionRate: sCode ? String(rateNum) : '1',
+      primaryCode: pCode,
+      secondaryCode: sCode,
+      label: summary,
+    };
+
+    setSelectedUnit(nextUnitObj);
+    setUnitLabel(pCode);
+    setUnitModalVisible(false);
+  };
+
+  const handleCreateCustomUnit = async () => {
+    const trimmedName = customUnitName.trim();
+    const trimmedCode = (customUnitCode.trim() || trimmedName.slice(0, 3)).toUpperCase();
+    if (!trimmedName) {
+      Alert.alert(t('item.validation_title'), 'Please enter a unit name.');
+      return;
+    }
+    const newUnit = {
+      code: trimmedCode,
+      name: trimmedName,
+      display: `${trimmedName.toUpperCase()} ( ${trimmedCode} )`,
+    };
+    setCustomUnits((prev) => [newUnit, ...prev.filter((u) => u.code !== trimmedCode)]);
+    if (companyId) {
+      try {
+        await saveInventoryUnit(companyId, { name: trimmedName, code: trimmedCode, decimal: true });
+      } catch (err) {
+        console.warn('Failed to save custom unit', err);
+      }
+    }
+    if (modalUnitTarget === 'primary') {
+      setModalPrimaryUnit(trimmedCode);
+    } else {
+      setModalSecondaryUnit(trimmedCode);
+    }
+    setCustomUnitName('');
+    setCustomUnitCode('');
+    setAddCustomVisible(false);
+  };
+
+  useEffect(() => {
+    const incomingUnit = route?.params?.selectedUnit;
+    if (incomingUnit) {
+      setSelectedUnit(incomingUnit);
+      const pCode = incomingUnit.primaryCode || getUnitCode(incomingUnit.primaryUnit);
+      setUnitLabel(pCode);
     }
   }, [route?.params?.selectedUnit]);
 
   const conversionSummary = useMemo(() => {
-    if (!selectedUnit?.primaryUnit) return '';
-    if (!selectedUnit?.secondaryUnit || selectedUnit.primaryUnit === selectedUnit.secondaryUnit) {
-      return t(`item.units.${selectedUnit.primaryUnit}`);
-    }
+    if (!selectedUnit) return '';
+    const pCode = selectedUnit.primaryCode || (selectedUnit.primaryUnit ? getUnitCode(selectedUnit.primaryUnit) : 'PCS');
+    const sCode =
+      selectedUnit.secondaryCode || (selectedUnit.secondaryUnit ? getUnitCode(selectedUnit.secondaryUnit) : null);
+    const rate = selectedUnit.conversionRate || '1';
 
-    const rate = selectedUnit.conversionRate || '0';
-    const primary = t(`item.unit_short.${selectedUnit.primaryUnit}`);
-    const secondary = t(`item.unit_short.${selectedUnit.secondaryUnit}`);
-    return `1 ${primary} = ${rate} ${secondary}`;
-  }, [selectedUnit, t]);
+    if (!sCode || sCode === pCode || parseFloat(rate) <= 1) {
+      return pCode;
+    }
+    return `1 ${pCode} = ${rate} ${sCode}`;
+  }, [selectedUnit]);
 
   const filteredCategories = useMemo(() => {
     const search = categorySearch.trim().toLowerCase();
@@ -117,15 +371,101 @@ export default function AddItemScreen({ navigation, route }: any) {
     return (((sale - purchase) / sale) * 100).toFixed(2);
   }, [purchasePrice, salePrice]);
 
+  const handlePurchasePriceChange = (val: string) => {
+    setPurchasePrice(val);
+    const pNum = parseFloat(val) || 0;
+    const sNum = parseFloat(openingStock) || 0;
+    if (sNum > 0 && pNum > 0) {
+      setStockValue((sNum * pNum).toFixed(2));
+    }
+  };
+
+  const handleOpeningStockChange = (val: string) => {
+    setOpeningStock(val);
+    const sNum = parseFloat(val) || 0;
+    const pNum = parseFloat(purchasePrice) || 0;
+    if (sNum > 0 && pNum > 0) {
+      setStockValue((sNum * pNum).toFixed(2));
+    }
+  };
+
   const assignCode = () => {
     const code = `HG-${Date.now().toString().slice(-6)}`;
     setItemCode(code);
   };
 
+  const handleTakePhoto = async () => {
+    try {
+      setCameraModalVisible(false);
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(t('item.camera_options'), 'Camera permission is required to capture product photos.');
+        return;
+      }
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.8,
+      });
+      if (!result.canceled && result.assets?.[0]?.uri) {
+        const savedUri = await persistItemImage(result.assets[0].uri);
+        setImageUri(savedUri);
+      }
+    } catch (error) {
+      console.warn('Camera capture failed', error);
+      Alert.alert(t('item.camera_options'), 'Could not capture photo.');
+    }
+  };
+
+  const handlePickFromGallery = async () => {
+    try {
+      setCameraModalVisible(false);
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        Alert.alert(t('item.camera_options'), 'Photo gallery permission is required to select photos.');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.8,
+      });
+      if (!result.canceled && result.assets?.[0]?.uri) {
+        const savedUri = await persistItemImage(result.assets[0].uri);
+        setImageUri(savedUri);
+      }
+    } catch (error) {
+      console.warn('Gallery pick failed', error);
+      Alert.alert(t('item.camera_options'), 'Could not select photo.');
+    }
+  };
+
+  const handleRemoveImage = () => {
+    setCameraModalVisible(false);
+    setImageUri(null);
+  };
+
+  const handleScanBarcode = () => {
+    setCameraModalVisible(false);
+    Alert.alert(
+      t('item.scan_barcode'),
+      'Please enter or update the barcode in the Barcode field below.',
+    );
+  };
+
   const clearForm = () => {
     setItemName('');
-    setUnitLabel('');
-    setSelectedUnit(null);
+    setUnitLabel('PCS');
+    setSelectedUnit({
+      primaryUnit: 'piece',
+      secondaryUnit: null,
+      conversionRate: '1',
+      primaryCode: 'PCS',
+      secondaryCode: null,
+      label: 'PCS',
+    });
     setItemCode('');
     setBarcode('');
     setSelectedCategory(null);
@@ -139,6 +479,7 @@ export default function AddItemScreen({ navigation, route }: any) {
     setMinimumStock('');
     setLocation('');
     setDescription('');
+    setImageUri(null);
     setTrackInventory(true);
     setWholesaleEnabled(false);
     setTaxEnabled(false);
@@ -158,29 +499,61 @@ export default function AddItemScreen({ navigation, route }: any) {
     }
 
     try {
+      const primaryCode = selectedUnit?.primaryCode
+        ? selectedUnit.primaryCode
+        : selectedUnit?.primaryUnit
+        ? getUnitCode(selectedUnit.primaryUnit)
+        : getUnitCode(unitLabel || 'PCS');
+
+      const secondaryCode = selectedUnit?.secondaryCode
+        ? selectedUnit.secondaryCode
+        : selectedUnit?.secondaryUnit
+        ? getUnitCode(selectedUnit.secondaryUnit)
+        : null;
+
+      const rateVal = selectedUnit?.conversionRate ? parseFloat(selectedUnit.conversionRate) : 1;
+      const parsedSale = Number.parseFloat(salePrice) || 0;
+      const parsedPurchase = Number.parseFloat(purchasePrice) || 0;
+      const parsedOpening = trackInventory ? Number.parseFloat(openingStock) || 0 : 0;
+      const parsedValue = Number.parseFloat(stockValue) || (parsedOpening * parsedPurchase);
+
       const productInput = {
         companyId,
         name: itemName.trim(),
         sku: itemCode.trim() || null,
         barcode: barcode.trim() || null,
-        unit: selectedUnit?.primaryUnit ? String(selectedUnit.primaryUnit).toUpperCase() : unitLabel.trim() || 'PCS',
-        salePrice: Number.parseFloat(salePrice) || 0,
-        purchasePrice: Number.parseFloat(purchasePrice) || 0,
-        openingStock: trackInventory ? Number.parseFloat(openingStock) || 0 : 0,
+        unit: primaryCode,
+        secondaryUnit: secondaryCode && secondaryCode !== primaryCode ? secondaryCode : null,
+        conversionRate: rateVal > 0 ? rateVal : 1,
+        salePrice: parsedSale,
+        purchasePrice: parsedPurchase,
+        openingStock: parsedOpening,
+        openingStockValue: parsedValue,
         lowStockQty: Number.parseFloat(minimumStock) || 0,
+        location: location.trim() || null,
+        description: description.trim() || null,
+        imageUri: imageUri || null,
+        categoryId: selectedCategory || null,
       };
 
-      const existing = isEditMode && initialItem?.id ? await repositories.products.findById(String(initialItem.id)) : null;
-      if (existing) {
-        const updatedProduct = await repositories.products.update(String(initialItem.id), {
+      const targetProductId = editItemIdRef.current || (initialItem?.id ? String(initialItem.id) : null);
+      if (isEditMode && targetProductId) {
+        const updatedProduct = await repositories.products.update(targetProductId, {
           name: productInput.name,
           sku: productInput.sku,
           barcode: productInput.barcode,
           unit: productInput.unit,
+          secondary_unit: productInput.secondaryUnit,
+          conversion_rate: productInput.conversionRate,
           sale_price: productInput.salePrice,
           purchase_price: productInput.purchasePrice,
           current_stock: productInput.openingStock,
+          opening_stock_value: productInput.openingStockValue,
           low_stock_qty: productInput.lowStockQty,
+          location: productInput.location,
+          description: productInput.description,
+          image_uri: imageUri || null,
+          category_id: productInput.categoryId,
           sync_status: 'pending',
         } as Partial<DbRow>);
         await enqueueEntityMutation({
@@ -190,12 +563,19 @@ export default function AddItemScreen({ navigation, route }: any) {
           operation: 'update',
           payload: updatedProduct,
         });
+        Alert.alert(
+          t('common.success', 'Success'),
+          t('item.item_updated', 'Item updated successfully!'),
+          [{ text: t('common.ok', 'OK'), onPress: () => navigation.goBack() }]
+        );
+        return;
       } else {
         await createProduct(productInput);
       }
 
       if (keepOpen) {
         clearForm();
+        Alert.alert(t('common.success', 'Success'), t('item.item_created', 'Item created successfully!'));
       } else {
         navigation.goBack();
       }
@@ -242,7 +622,7 @@ export default function AddItemScreen({ navigation, route }: any) {
           <TextInput
             style={styles.input}
             value={purchasePrice}
-            onChangeText={setPurchasePrice}
+            onChangeText={handlePurchasePriceChange}
             placeholder={t('item.purchase_price')}
             placeholderTextColor="#969BA7"
             keyboardType="numeric"
@@ -291,7 +671,7 @@ export default function AddItemScreen({ navigation, route }: any) {
             <TextInput
               style={[styles.input, styles.flexInput]}
               value={openingStock}
-              onChangeText={setOpeningStock}
+              onChangeText={handleOpeningStockChange}
               placeholder={t('item.opening_stock')}
               placeholderTextColor="#969BA7"
               keyboardType="numeric"
@@ -347,10 +727,18 @@ export default function AddItemScreen({ navigation, route }: any) {
           <Ionicons name="arrow-back" size={25} color={COLORS.textDark} />
         </TouchableOpacity>
         <Text style={styles.headerTitle} allowFontScaling={false}>{isEditMode ? t('item.edit_item') : t('item.add_item')}</Text>
-        <TouchableOpacity style={styles.headerIcon}>
+        <TouchableOpacity
+          style={styles.headerIcon}
+          activeOpacity={0.75}
+          onPress={() => setCameraModalVisible(true)}
+        >
           <Ionicons name="camera-outline" size={25} color="#0078B8" />
         </TouchableOpacity>
-        <TouchableOpacity style={styles.headerIcon}>
+        <TouchableOpacity
+          style={styles.headerIcon}
+          activeOpacity={0.75}
+          onPress={() => setSettingsVisible(true)}
+        >
           <Ionicons name="settings-outline" size={25} color="#69707D" />
         </TouchableOpacity>
       </View>
@@ -387,23 +775,19 @@ export default function AddItemScreen({ navigation, route }: any) {
                 <TouchableOpacity
                   style={styles.selectUnitButton}
                   activeOpacity={0.8}
-                  onPress={() =>
-                    navigation.navigate('AddItemUnit', {
-                      primaryUnit: selectedUnit?.primaryUnit,
-                      secondaryUnit: selectedUnit?.secondaryUnit,
-                      conversionRate: selectedUnit?.conversionRate,
-                    })
-                  }
+                  onPress={openUnitModal}
                 >
                   <Text style={styles.selectUnitText} numberOfLines={1} allowFontScaling={false}>
-                    {unitLabel ? t('item.edit_unit') : t('item.add_unit')}
+                    {unitLabel ? `${unitLabel} (${t('item.edit_unit')})` : t('item.add_unit')}
                   </Text>
                 </TouchableOpacity>
               ) : null}
             </View>
 
             {itemMode === 'product' && conversionSummary ? (
-              <Text style={styles.conversionSummary} allowFontScaling={false}>{conversionSummary}</Text>
+              <Text style={styles.conversionSummary} allowFontScaling={false}>
+                {conversionSummary}
+              </Text>
             ) : null}
 
             <View style={styles.codeInputWrap}>
@@ -436,16 +820,53 @@ export default function AddItemScreen({ navigation, route }: any) {
               <Ionicons name="caret-down" size={16} color="#858B96" />
             </TouchableOpacity>
 
-            <View style={styles.imageUploadCard}>
-              <View style={styles.imageIconBox}>
-                <Ionicons name="image-outline" size={22} color="#087EA3" />
+            {imageUri ? (
+              <View style={styles.imagePreviewCard}>
+                <Image source={{ uri: imageUri }} style={styles.imageThumbnail} />
+                <View style={styles.imagePreviewInfo}>
+                  <Text style={styles.imagePreviewTitle} allowFontScaling={false}>
+                    {t('item.image_attached')}
+                  </Text>
+                  <View style={styles.imagePreviewBtnRow}>
+                    <TouchableOpacity
+                      style={styles.imageChangeBtn}
+                      activeOpacity={0.7}
+                      onPress={() => setCameraModalVisible(true)}
+                    >
+                      <Ionicons name="camera-outline" size={14} color="#0078B8" />
+                      <Text style={styles.imageChangeText} allowFontScaling={false}>
+                        {t('item.change_image')}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.imageRemoveBtn}
+                      activeOpacity={0.7}
+                      onPress={handleRemoveImage}
+                    >
+                      <Ionicons name="trash-outline" size={14} color="#EF4444" />
+                      <Text style={styles.imageRemoveText} allowFontScaling={false}>
+                        {t('item.remove_image')}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
               </View>
-              <View style={styles.imageTextWrap}>
-                <Text style={styles.imageTitle} allowFontScaling={false}>{t('item.upload_item_image')}</Text>
-                <Text style={styles.imageSub} allowFontScaling={false}>{t('item.upload_item_image_hint')}</Text>
-              </View>
-              <Ionicons name="add-circle" size={22} color="#087EA3" />
-            </View>
+            ) : (
+              <TouchableOpacity
+                style={styles.imageUploadCard}
+                activeOpacity={0.7}
+                onPress={() => setCameraModalVisible(true)}
+              >
+                <View style={styles.imageIconBox}>
+                  <Ionicons name="camera-outline" size={22} color="#087EA3" />
+                </View>
+                <View style={styles.imageTextWrap}>
+                  <Text style={styles.imageTitle} allowFontScaling={false}>{t('item.upload_item_image')}</Text>
+                  <Text style={styles.imageSub} allowFontScaling={false}>{t('item.upload_item_image_hint')}</Text>
+                </View>
+                <Ionicons name="add-circle" size={22} color="#087EA3" />
+              </TouchableOpacity>
+            )}
           </View>
 
           <View style={styles.blueDivider} />
@@ -542,6 +963,413 @@ export default function AddItemScreen({ navigation, route }: any) {
             </View>
           </TouchableWithoutFeedback>
         </TouchableOpacity>
+      </Modal>
+
+      {/* Camera / Image Action Modal */}
+      <Modal
+        visible={cameraModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCameraModalVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalOverlay}
+          activeOpacity={1}
+          onPress={() => setCameraModalVisible(false)}
+        >
+          <TouchableWithoutFeedback>
+            <View style={styles.actionSheetModal}>
+              <View style={styles.actionSheetHeader}>
+                <Text style={styles.actionSheetTitle} allowFontScaling={false}>
+                  {t('item.camera_options')}
+                </Text>
+                <TouchableOpacity
+                  style={styles.actionSheetClose}
+                  onPress={() => setCameraModalVisible(false)}
+                >
+                  <Ionicons name="close" size={24} color="#6B7280" />
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.actionSheetBody}>
+                <TouchableOpacity
+                  style={styles.actionSheetOption}
+                  activeOpacity={0.7}
+                  onPress={handleTakePhoto}
+                >
+                  <View style={[styles.actionOptionIconWrap, { backgroundColor: '#EAF6FF' }]}>
+                    <Ionicons name="camera" size={22} color="#0078B8" />
+                  </View>
+                  <View style={styles.actionOptionTextWrap}>
+                    <Text style={styles.actionOptionTitle} allowFontScaling={false}>
+                      {t('item.take_photo')}
+                    </Text>
+                    <Text style={styles.actionOptionSubtitle} allowFontScaling={false}>
+                      Capture photo directly using device camera
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.actionSheetOption}
+                  activeOpacity={0.7}
+                  onPress={handlePickFromGallery}
+                >
+                  <View style={[styles.actionOptionIconWrap, { backgroundColor: '#ECFDF5' }]}>
+                    <Ionicons name="images" size={22} color="#10B981" />
+                  </View>
+                  <View style={styles.actionOptionTextWrap}>
+                    <Text style={styles.actionOptionTitle} allowFontScaling={false}>
+                      {t('item.choose_gallery')}
+                    </Text>
+                    <Text style={styles.actionOptionSubtitle} allowFontScaling={false}>
+                      Select photo from gallery or downloads
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.actionSheetOption}
+                  activeOpacity={0.7}
+                  onPress={handleScanBarcode}
+                >
+                  <View style={[styles.actionOptionIconWrap, { backgroundColor: '#FEF3C7' }]}>
+                    <Ionicons name="barcode" size={22} color="#D97706" />
+                  </View>
+                  <View style={styles.actionOptionTextWrap}>
+                    <Text style={styles.actionOptionTitle} allowFontScaling={false}>
+                      {t('item.scan_barcode')}
+                    </Text>
+                    <Text style={styles.actionOptionSubtitle} allowFontScaling={false}>
+                      Add or edit barcode and product code
+                    </Text>
+                  </View>
+                  <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+                </TouchableOpacity>
+
+                {imageUri ? (
+                  <TouchableOpacity
+                    style={[styles.actionSheetOption, styles.actionOptionDestructive]}
+                    activeOpacity={0.7}
+                    onPress={handleRemoveImage}
+                  >
+                    <View style={[styles.actionOptionIconWrap, { backgroundColor: '#FEE2E2' }]}>
+                      <Ionicons name="trash-outline" size={22} color="#EF4444" />
+                    </View>
+                    <View style={styles.actionOptionTextWrap}>
+                      <Text style={[styles.actionOptionTitle, { color: '#EF4444' }]} allowFontScaling={false}>
+                        {t('item.remove_image')}
+                      </Text>
+                      <Text style={styles.actionOptionSubtitle} allowFontScaling={false}>
+                        Remove the attached photo from this item
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            </View>
+          </TouchableWithoutFeedback>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* Item Settings Modal */}
+      <Modal
+        visible={settingsVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSettingsVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.modalOverlay}
+          activeOpacity={1}
+          onPress={() => setSettingsVisible(false)}
+        >
+          <TouchableWithoutFeedback>
+            <View style={styles.actionSheetModal}>
+              <View style={styles.actionSheetHeader}>
+                <Text style={styles.actionSheetTitle} allowFontScaling={false}>
+                  {t('item.item_settings')}
+                </Text>
+                <TouchableOpacity
+                  style={styles.actionSheetClose}
+                  onPress={() => setSettingsVisible(false)}
+                >
+                  <Ionicons name="close" size={24} color="#6B7280" />
+                </TouchableOpacity>
+              </View>
+
+              <ScrollView style={styles.settingsModalBody} showsVerticalScrollIndicator={false}>
+                <View style={styles.settingToggleItem}>
+                  <View style={styles.settingToggleInfo}>
+                    <Text style={styles.settingToggleTitle} allowFontScaling={false}>
+                      {t('item.enable_wholesale_price')}
+                    </Text>
+                    <Text style={styles.settingToggleDescription} allowFontScaling={false}>
+                      Show wholesale pricing field in pricing tab
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.smallSwitch, wholesaleEnabled && styles.smallSwitchOn]}
+                    activeOpacity={0.8}
+                    onPress={() => setWholesaleEnabled((v) => !v)}
+                  >
+                    <View style={[styles.smallSwitchKnob, wholesaleEnabled && styles.smallSwitchKnobOn]} />
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.settingToggleItem}>
+                  <View style={styles.settingToggleInfo}>
+                    <Text style={styles.settingToggleTitle} allowFontScaling={false}>
+                      {t('item.enable_vat')}
+                    </Text>
+                    <Text style={styles.settingToggleDescription} allowFontScaling={false}>
+                      Configure GST/VAT percentage and tax rates
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.smallSwitch, taxEnabled && styles.smallSwitchOn]}
+                    activeOpacity={0.8}
+                    onPress={() => setTaxEnabled((v) => !v)}
+                  >
+                    <View style={[styles.smallSwitchKnob, taxEnabled && styles.smallSwitchKnobOn]} />
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.settingToggleItem}>
+                  <View style={styles.settingToggleInfo}>
+                    <Text style={styles.settingToggleTitle} allowFontScaling={false}>
+                      {t('item.track_inventory')}
+                    </Text>
+                    <Text style={styles.settingToggleDescription} allowFontScaling={false}>
+                      Update stock quantity automatically on sales and purchases
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.smallSwitch, trackInventory && styles.smallSwitchOn]}
+                    activeOpacity={0.8}
+                    onPress={() => setTrackInventory((v) => !v)}
+                  >
+                    <View style={[styles.smallSwitchKnob, trackInventory && styles.smallSwitchKnobOn]} />
+                  </TouchableOpacity>
+                </View>
+              </ScrollView>
+
+              <TouchableOpacity
+                style={styles.settingsDoneButton}
+                activeOpacity={0.85}
+                onPress={() => setSettingsVisible(false)}
+              >
+                <Text style={styles.settingsDoneText} allowFontScaling={false}>
+                  {t('common.done') || 'Done'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </TouchableWithoutFeedback>
+        </TouchableOpacity>
+      </Modal>
+
+      {/* In-Screen Unit Selection & Conversion Modal (Never leaves AddItemScreen!) */}
+      <Modal visible={unitModalVisible} transparent animationType="slide" onRequestClose={() => setUnitModalVisible(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.modalOverlay}>
+          <TouchableOpacity activeOpacity={1} style={styles.modalOverlay} onPress={() => setUnitModalVisible(false)}>
+            <TouchableWithoutFeedback>
+              <View style={styles.unitModalContainer}>
+                {/* Modal Header */}
+                <View style={styles.unitModalHeader}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.unitModalTitle} allowFontScaling={false}>
+                      {t('item.add_item_unit')}
+                    </Text>
+                    <Text style={styles.unitModalSubtitle} allowFontScaling={false}>
+                      {modalUnitTarget === 'primary' ? t('item.primary_unit') : t('item.secondary_unit')}
+                    </Text>
+                  </View>
+                  <TouchableOpacity style={styles.modalClose} onPress={() => setUnitModalVisible(false)}>
+                    <Ionicons name="close" size={26} color="#9294A5" />
+                  </TouchableOpacity>
+                </View>
+
+                {/* Target Switcher: Primary Unit vs Secondary Unit */}
+                <View style={styles.unitTargetRow}>
+                  <TouchableOpacity
+                    style={[styles.unitTargetBtn, modalUnitTarget === 'primary' && styles.unitTargetBtnActive]}
+                    onPress={() => { setModalUnitTarget('primary'); setUnitSearch(''); }}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.unitTargetLabel} allowFontScaling={false}>{t('item.primary_unit')}</Text>
+                    <Text style={[styles.unitTargetValue, modalUnitTarget === 'primary' && styles.unitTargetValueActive]} numberOfLines={1} allowFontScaling={false}>
+                      {modalPrimaryUnit || 'Select'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[styles.unitTargetBtn, modalUnitTarget === 'secondary' && styles.unitTargetBtnActive]}
+                    onPress={() => { setModalUnitTarget('secondary'); setUnitSearch(''); }}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.unitTargetLabel} allowFontScaling={false}>{t('item.secondary_unit')}</Text>
+                    <Text style={[styles.unitTargetValue, modalUnitTarget === 'secondary' && styles.unitTargetValueActive]} numberOfLines={1} allowFontScaling={false}>
+                      {modalSecondaryUnit || t('item.single_unit')}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                {/* Conversion Rate Setup (if secondary unit selected) */}
+                {modalSecondaryUnit && modalSecondaryUnit !== modalPrimaryUnit ? (
+                  <View style={styles.modalConversionCard}>
+                    <Text style={styles.modalConversionTitle} allowFontScaling={false}>
+                      {t('item.select_conversion_rate')}
+                    </Text>
+                    <View style={styles.modalConversionRow}>
+                      <Text style={styles.modalConversionUnit} allowFontScaling={false}>
+                        1 {modalPrimaryUnit}
+                      </Text>
+                      <Text style={styles.modalConversionEqual} allowFontScaling={false}>=</Text>
+                      <TextInput
+                        style={styles.modalConversionInput}
+                        value={modalConversionRate}
+                        onChangeText={setModalConversionRate}
+                        placeholder="e.g. 50"
+                        placeholderTextColor="#969BA7"
+                        keyboardType="numeric"
+                        allowFontScaling={false}
+                      />
+                      <Text style={styles.modalConversionUnit} allowFontScaling={false}>
+                        {modalSecondaryUnit}
+                      </Text>
+                    </View>
+                    <Text style={styles.modalConversionHint} allowFontScaling={false}>
+                      1 {modalPrimaryUnit} = {modalConversionRate || '50'} {modalSecondaryUnit} (e.g. Cement 1 Bag = 50 Kg)
+                    </Text>
+                  </View>
+                ) : null}
+
+                {/* Search Bar matching Vyapar screenshots */}
+                <View style={styles.unitSearchContainer}>
+                  <Ionicons name="search-outline" size={20} color="#087EA3" />
+                  <TextInput
+                    style={styles.unitSearchInput}
+                    value={unitSearch}
+                    onChangeText={setUnitSearch}
+                    placeholder={t('item.search_unit')}
+                    placeholderTextColor="#969BA7"
+                    allowFontScaling={false}
+                  />
+                  {unitSearch ? (
+                    <TouchableOpacity onPress={() => setUnitSearch('')}>
+                      <Ionicons name="close-circle" size={18} color="#969BA7" />
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+
+                {/* Add Custom Unit Inline */}
+                {addCustomVisible ? (
+                  <View style={styles.customUnitBox}>
+                    <Text style={styles.customUnitHeading} allowFontScaling={false}>{t('item.add_custom_unit')}</Text>
+                    <View style={styles.customUnitInputs}>
+                      <TextInput
+                        style={[styles.customInput, { flex: 2 }]}
+                        value={customUnitName}
+                        onChangeText={setCustomUnitName}
+                        placeholder={t('item.enter_unit_name')}
+                        placeholderTextColor="#969BA7"
+                        allowFontScaling={false}
+                      />
+                      <TextInput
+                        style={[styles.customInput, { flex: 1 }]}
+                        value={customUnitCode}
+                        onChangeText={setCustomUnitCode}
+                        placeholder={t('item.enter_unit_code')}
+                        placeholderTextColor="#969BA7"
+                        autoCapitalize="characters"
+                        allowFontScaling={false}
+                      />
+                    </View>
+                    <View style={styles.customUnitButtons}>
+                      <TouchableOpacity style={styles.customCancelBtn} onPress={() => setAddCustomVisible(false)}>
+                        <Text style={styles.customCancelText} allowFontScaling={false}>{t('common.cancel')}</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity style={styles.customSaveBtn} onPress={handleCreateCustomUnit}>
+                        <Text style={styles.customSaveText} allowFontScaling={false}>{t('common.save')}</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ) : (
+                  <TouchableOpacity
+                    style={styles.addUnitRowBtn}
+                    activeOpacity={0.7}
+                    onPress={() => setAddCustomVisible(true)}
+                  >
+                    <Ionicons name="add-circle" size={20} color="#087EA3" />
+                    <Text style={styles.addUnitRowText} allowFontScaling={false}>{t('item.add_custom_unit')}</Text>
+                  </TouchableOpacity>
+                )}
+
+                {/* Unit List */}
+                <ScrollView style={styles.unitListScroll} showsVerticalScrollIndicator={true} keyboardShouldPersistTaps="handled">
+                  {modalUnitTarget === 'secondary' ? (
+                    <TouchableOpacity
+                      key="single_unit"
+                      style={[styles.unitListItem, modalSecondaryUnit === null && styles.unitListItemSelected]}
+                      onPress={() => setModalSecondaryUnit(null)}
+                    >
+                      <Text style={[styles.unitListItemText, modalSecondaryUnit === null && styles.unitListItemTextSelected]} allowFontScaling={false}>
+                        {t('item.single_unit')}
+                      </Text>
+                      {modalSecondaryUnit === null ? (
+                        <Ionicons name="checkmark-circle" size={22} color="#087EA3" />
+                      ) : null}
+                    </TouchableOpacity>
+                  ) : null}
+
+                  {allAvailableUnits.map((u) => {
+                    const isSelected =
+                      modalUnitTarget === 'primary'
+                        ? modalPrimaryUnit === u.code
+                        : modalSecondaryUnit === u.code;
+
+                    return (
+                      <TouchableOpacity
+                        key={u.code}
+                        style={[styles.unitListItem, isSelected && styles.unitListItemSelected]}
+                        onPress={() => {
+                          if (modalUnitTarget === 'primary') {
+                            setModalPrimaryUnit(u.code);
+                          } else {
+                            setModalSecondaryUnit(u.code);
+                            if (!modalConversionRate) {
+                              setModalConversionRate(u.code === 'KG' ? '50' : '10');
+                            }
+                          }
+                        }}
+                      >
+                        <Text style={[styles.unitListItemText, isSelected && styles.unitListItemTextSelected]} allowFontScaling={false}>
+                          {u.display}
+                        </Text>
+                        {isSelected ? (
+                          <Ionicons name="checkmark-circle" size={22} color="#087EA3" />
+                        ) : null}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+
+                {/* Modal Bottom Buttons */}
+                <View style={styles.unitModalBottomBar}>
+                  <TouchableOpacity style={styles.unitModalCancel} onPress={() => setUnitModalVisible(false)}>
+                    <Text style={styles.unitModalCancelText} allowFontScaling={false}>{t('common.cancel')}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={styles.unitModalApply} onPress={applyUnitSelection}>
+                    <Text style={styles.unitModalApplyText} allowFontScaling={false}>{t('common.save')}</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </TouchableWithoutFeedback>
+          </TouchableOpacity>
+        </KeyboardAvoidingView>
       </Modal>
     </SafeAreaView>
   );
@@ -878,4 +1706,422 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   applyText: { color: COLORS.white, fontSize: 15, fontWeight: '800' },
+  imagePreviewCard: {
+    marginTop: 18,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#D6EAF8',
+    backgroundColor: '#F6FBFF',
+    padding: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+  },
+  imageThumbnail: {
+    width: 60,
+    height: 60,
+    borderRadius: 8,
+    backgroundColor: '#E5E7EB',
+  },
+  imagePreviewInfo: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+  imagePreviewTitle: {
+    color: COLORS.textDark,
+    fontSize: 14,
+    fontWeight: '700',
+    marginBottom: 6,
+  },
+  imagePreviewBtnRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  imageChangeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#EAF6FF',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  imageChangeText: {
+    color: '#0078B8',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  imageRemoveBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#FEE2E2',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+  },
+  imageRemoveText: {
+    color: '#EF4444',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  actionSheetModal: {
+    backgroundColor: COLORS.white,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    paddingBottom: 28,
+    maxHeight: '80%',
+  },
+  actionSheetHeader: {
+    height: 60,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    borderBottomWidth: 1,
+    borderBottomColor: '#ECEEF2',
+  },
+  actionSheetTitle: {
+    color: COLORS.textDark,
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  actionSheetClose: {
+    padding: 6,
+  },
+  actionSheetBody: {
+    paddingVertical: 8,
+  },
+  actionSheetOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F5F6F8',
+  },
+  actionOptionDestructive: {
+    borderBottomWidth: 0,
+  },
+  actionOptionIconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 14,
+  },
+  actionOptionTextWrap: {
+    flex: 1,
+  },
+  actionOptionTitle: {
+    color: COLORS.textDark,
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 2,
+  },
+  actionOptionSubtitle: {
+    color: '#858B96',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  settingsModalBody: {
+    paddingHorizontal: 20,
+    paddingVertical: 12,
+    maxHeight: 380,
+  },
+  settingToggleItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6',
+  },
+  settingToggleInfo: {
+    flex: 1,
+    paddingRight: 16,
+  },
+  settingToggleTitle: {
+    color: COLORS.textDark,
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 2,
+  },
+  settingToggleDescription: {
+    color: '#858B96',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  settingsDoneButton: {
+    height: 48,
+    marginHorizontal: 20,
+    marginTop: 16,
+    borderRadius: 24,
+    backgroundColor: '#0078B8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  settingsDoneText: {
+    color: COLORS.white,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  // Unit Selection Modal Styles
+  unitModalContainer: {
+    width: '92%',
+    maxHeight: '85%',
+    backgroundColor: COLORS.white,
+    borderRadius: 16,
+    paddingTop: 18,
+    paddingHorizontal: 16,
+    paddingBottom: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.15,
+    shadowRadius: 12,
+    elevation: 8,
+  },
+  unitModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    paddingBottom: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F0F2F5',
+  },
+  unitModalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: COLORS.textDark,
+  },
+  unitModalSubtitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#087EA3',
+    marginTop: 2,
+  },
+  unitTargetRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 12,
+    marginBottom: 10,
+  },
+  unitTargetBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: '#E2E6EE',
+    backgroundColor: '#F8FAFC',
+  },
+  unitTargetBtnActive: {
+    borderColor: '#087EA3',
+    backgroundColor: '#F0F9FF',
+  },
+  unitTargetLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#667085',
+    marginBottom: 2,
+  },
+  unitTargetValue: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#344054',
+  },
+  unitTargetValueActive: {
+    color: '#087EA3',
+  },
+  modalConversionCard: {
+    backgroundColor: '#F0F9FF',
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+  },
+  modalConversionTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0369A1',
+    marginBottom: 8,
+  },
+  modalConversionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  modalConversionUnit: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: COLORS.textDark,
+  },
+  modalConversionEqual: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#087EA3',
+  },
+  modalConversionInput: {
+    width: 70,
+    height: 38,
+    borderWidth: 1.5,
+    borderColor: '#087EA3',
+    borderRadius: 8,
+    backgroundColor: COLORS.white,
+    textAlign: 'center',
+    fontSize: 15,
+    fontWeight: '800',
+    color: COLORS.textDark,
+  },
+  modalConversionHint: {
+    fontSize: 11,
+    color: '#0369A1',
+    marginTop: 6,
+    fontWeight: '500',
+  },
+  unitSearchContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F4F6F9',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    height: 42,
+    marginBottom: 10,
+    gap: 8,
+  },
+  unitSearchInput: {
+    flex: 1,
+    height: '100%',
+    fontSize: 14,
+    color: COLORS.textDark,
+  },
+  addUnitRowBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    marginBottom: 6,
+  },
+  addUnitRowText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#087EA3',
+  },
+  customUnitBox: {
+    backgroundColor: '#F8FAFC',
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#E2E6EE',
+  },
+  customUnitHeading: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#344054',
+    marginBottom: 8,
+  },
+  customUnitInputs: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 8,
+  },
+  customInput: {
+    height: 38,
+    borderWidth: 1,
+    borderColor: '#D4D8E0',
+    borderRadius: 6,
+    backgroundColor: COLORS.white,
+    paddingHorizontal: 10,
+    fontSize: 13,
+    color: COLORS.textDark,
+  },
+  customUnitButtons: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 10,
+  },
+  customCancelBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+  },
+  customCancelText: {
+    fontSize: 13,
+    color: '#667085',
+    fontWeight: '600',
+  },
+  customSaveBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 16,
+    borderRadius: 6,
+    backgroundColor: '#087EA3',
+  },
+  customSaveText: {
+    fontSize: 13,
+    color: COLORS.white,
+    fontWeight: '700',
+  },
+  unitListScroll: {
+    maxHeight: 250,
+  },
+  unitListItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6',
+  },
+  unitListItemSelected: {
+    backgroundColor: '#F0F9FF',
+  },
+  unitListItemText: {
+    fontSize: 14,
+    color: '#344054',
+    fontWeight: '500',
+  },
+  unitListItemTextSelected: {
+    color: '#087EA3',
+    fontWeight: '800',
+  },
+  unitModalBottomBar: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#F0F2F5',
+  },
+  unitModalCancel: {
+    flex: 1,
+    height: 44,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#D4D8E0',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unitModalCancelText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#667085',
+  },
+  unitModalApply: {
+    flex: 1,
+    height: 44,
+    borderRadius: 8,
+    backgroundColor: '#087EA3',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unitModalApplyText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.white,
+  },
 });

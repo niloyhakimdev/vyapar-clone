@@ -1,4 +1,4 @@
-export const ERP_SQLITE_SCHEMA_VERSION = 2;
+export const ERP_SQLITE_SCHEMA_VERSION = 5;
 
 export const tableColumns = {
   users: ['id', 'company_id', 'name', 'phone', 'email', 'role_id', 'pin_hash', 'token', 'status', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
@@ -7,7 +7,7 @@ export const tableColumns = {
   customers: ['id', 'company_id', 'name', 'phone', 'email', 'address', 'opening_balance', 'current_balance', 'credit_limit', 'status', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
   suppliers: ['id', 'company_id', 'name', 'phone', 'email', 'address', 'opening_balance', 'current_balance', 'credit_limit', 'status', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
   product_categories: ['id', 'company_id', 'name', 'description', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
-  products: ['id', 'company_id', 'category_id', 'name', 'sku', 'barcode', 'unit', 'sale_price', 'purchase_price', 'current_stock', 'low_stock_qty', 'batch_enabled', 'serial_enabled', 'status', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
+  products: ['id', 'company_id', 'category_id', 'name', 'sku', 'barcode', 'unit', 'secondary_unit', 'conversion_rate', 'sale_price', 'purchase_price', 'current_stock', 'opening_stock_value', 'low_stock_qty', 'location', 'description', 'image_uri', 'batch_enabled', 'serial_enabled', 'status', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
   taxes: ['id', 'company_id', 'name', 'percentage', 'mode', 'is_default', 'enabled', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
   invoices: ['id', 'company_id', 'type', 'invoice_no', 'party_id', 'invoice_date', 'due_date', 'source_invoice_id', 'reference_no', 'metadata', 'subtotal', 'discount_total', 'tax_total', 'total', 'paid_amount', 'balance_due', 'payment_status', 'status', 'notes', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
   invoice_items: ['id', 'company_id', 'invoice_id', 'product_id', 'item_name', 'quantity', 'unit', 'rate', 'discount_amount', 'tax_id', 'tax_amount', 'line_total', 'batch_no', 'serial_no', 'created_at', 'updated_at', 'deleted_at', 'version', 'sync_status', 'is_deleted'],
@@ -146,10 +146,16 @@ export const createTableStatements = [
     sku TEXT,
     barcode TEXT,
     unit TEXT NOT NULL DEFAULT 'PCS',
+    secondary_unit TEXT,
+    conversion_rate REAL NOT NULL DEFAULT 1,
     sale_price REAL NOT NULL DEFAULT 0,
     purchase_price REAL NOT NULL DEFAULT 0,
     current_stock REAL NOT NULL DEFAULT 0,
+    opening_stock_value REAL NOT NULL DEFAULT 0,
     low_stock_qty REAL NOT NULL DEFAULT 0,
+    location TEXT,
+    description TEXT,
+    image_uri TEXT,
     batch_enabled INTEGER NOT NULL DEFAULT 0,
     serial_enabled INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',

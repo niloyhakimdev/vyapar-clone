@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { loginWithPin, logoutSession, registerLocalBusiness, restoreAuthSession } from '../services/AuthService';
+import { loginWithGoogle, loginWithPin, logoutSession, registerLocalBusiness, restoreAuthSession, GoogleUserInput } from '../services/AuthService';
 import { useAppStateStore } from './useAppStateStore';
 import { useSettingsStore } from './useSettingsStore';
 
@@ -14,6 +14,7 @@ interface AuthState {
   phoneNumber: string | null;
   hydrate: () => Promise<void>;
   login: (pin: string, phone?: string) => Promise<void>;
+  loginGoogle: (input: GoogleUserInput) => Promise<void>;
   register: (name: string, phone: string, pin: string) => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -59,6 +60,27 @@ export const useAuthStore = create<AuthState>((set) => ({
       await useSettingsStore.getState().loadSettings();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Login failed.';
+      set({ isLoading: false, error: message });
+      useAppStateStore.getState().showToast('error', message);
+    }
+  },
+
+  loginGoogle: async (input: GoogleUserInput) => {
+    set({ isLoading: true, error: null });
+    try {
+      const session = await loginWithGoogle(input);
+      set({
+        isLoggedIn: true,
+        isLoading: false,
+        userId: session.userId,
+        companyId: session.companyId,
+        roleId: session.roleId,
+        businessName: session.businessName,
+        phoneNumber: session.phoneNumber,
+      });
+      await useSettingsStore.getState().loadSettings();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Google login failed.';
       set({ isLoading: false, error: message });
       useAppStateStore.getState().showToast('error', message);
     }

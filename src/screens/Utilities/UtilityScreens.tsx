@@ -29,6 +29,7 @@ import {
   listExportLogs,
   listImportLogs,
   pickBackupFilePreview,
+  readBackupPreview,
   pickImportFile,
   printUtilityFile,
   restoreBackup,
@@ -166,6 +167,40 @@ export function BackupRestoreScreen({ navigation }: any) {
     }
   };
 
+  const shareLastBackup = async () => {
+    if (!lastBackup) {
+      setMessage('No backup found to share. Please create a backup first.');
+      return;
+    }
+    try {
+      await shareUtilityFile(lastBackup.file_uri, lastBackup.file_name);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not share backup.');
+    }
+  };
+
+  const handleShareBackup = async (backup: BackupRecord) => {
+    try {
+      await shareUtilityFile(backup.file_uri, backup.file_name);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not share backup.');
+    }
+  };
+
+  const handleRestoreFromHistory = async (backup: BackupRecord) => {
+    setLoading(true);
+    setMessage('');
+    try {
+      const nextPreview = await readBackupPreview(backup.file_uri, backup.file_name);
+      setPreview(nextPreview);
+      setMessage('Backup validated. Tap "Restore Backup" below to restore.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Failed to read backup.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   return (
     <UtilityShell navigation={navigation} title="Backup & Restore" loading={loading}>
       <Section title="Backup Status">
@@ -180,6 +215,14 @@ export function BackupRestoreScreen({ navigation }: any) {
 
       <Section title="Backup Actions">
         <ActionButton icon="shield-checkmark-outline" label="Manual Backup" onPress={() => runBackup(false)} />
+        {lastBackup ? (
+          <ActionButton
+            icon="share-social-outline"
+            label="Share / Save to Google Drive / Files"
+            secondary
+            onPress={shareLastBackup}
+          />
+        ) : null}
         <ActionButton icon="cloud-upload-outline" label="Cloud Backup" secondary onPress={() => runBackup(true)} />
       </Section>
 
@@ -204,7 +247,20 @@ export function BackupRestoreScreen({ navigation }: any) {
       </Section>
 
       <Section title="Backup History">
-        {history.length ? history.map((backup) => <HistoryRow key={backup.id} title={backup.file_name} subtitle={`${formatDate(backup.created_at)} | ${backup.storage_type}`} status={backup.status} />) : <EmptyState text="No backups created yet." />}
+        {history.length ? (
+          history.map((backup) => (
+            <HistoryRow
+              key={backup.id}
+              title={backup.file_name}
+              subtitle={`${formatDate(backup.created_at)} | ${backup.storage_type}`}
+              status={backup.status}
+              onShare={() => handleShareBackup(backup)}
+              onRestore={() => handleRestoreFromHistory(backup)}
+            />
+          ))
+        ) : (
+          <EmptyState text="No backups created yet." />
+        )}
       </Section>
       <StatusMessage message={message} />
     </UtilityShell>
@@ -481,7 +537,19 @@ function Field({ label, value, onChangeText, placeholder }: { label: string; val
   );
 }
 
-function HistoryRow({ title, subtitle, status }: { title: string; subtitle: string; status: string }) {
+function HistoryRow({
+  title,
+  subtitle,
+  status,
+  onShare,
+  onRestore,
+}: {
+  title: string;
+  subtitle: string;
+  status: string;
+  onShare?: () => void;
+  onRestore?: () => void;
+}) {
   const statusColor = status.includes('fail') ? RED : status.includes('queue') ? '#F59E0B' : GREEN;
   return (
     <View style={styles.historyRow}>
@@ -493,6 +561,20 @@ function HistoryRow({ title, subtitle, status }: { title: string; subtitle: stri
         <Text style={styles.historySub} numberOfLines={1} allowFontScaling={false}>{subtitle}</Text>
       </View>
       <Text style={[styles.statusText, { color: statusColor }]} allowFontScaling={false}>{status || 'completed'}</Text>
+      {(onShare || onRestore) && (
+        <View style={styles.historyActions}>
+          {onShare ? (
+            <TouchableOpacity style={styles.historyActionBtn} activeOpacity={0.7} onPress={onShare}>
+              <Ionicons name="share-social-outline" size={17} color={BLUE} />
+            </TouchableOpacity>
+          ) : null}
+          {onRestore ? (
+            <TouchableOpacity style={styles.historyActionBtn} activeOpacity={0.7} onPress={onRestore}>
+              <Ionicons name="refresh-outline" size={17} color={GREEN} />
+            </TouchableOpacity>
+          ) : null}
+        </View>
+      )}
     </View>
   );
 }
@@ -799,5 +881,21 @@ const styles = StyleSheet.create({
   },
   statusError: {
     color: RED,
+  },
+  historyActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginLeft: 8,
+    gap: 6,
+  },
+  historyActionBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 6,
+    backgroundColor: '#EEF8FF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#D4E8F8',
   },
 });

@@ -22,6 +22,8 @@ import { InventoryProductRow, listProducts } from '../../services/InventoryQuery
 import { nextDocumentNumber, saveDocument } from '../../services/DocumentService';
 import { useAuthStore } from '../../store/useAuthStore';
 
+import { convertUnitPrice, getAvailableProductUnits, getUnitCode } from '../../utils/unitConversion';
+
 type BalanceType = 'receive' | 'pay';
 
 type Customer = {
@@ -39,6 +41,9 @@ type QuoteItem = {
   price: number;
   discount: number;
   tax: number;
+  units?: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
 };
 
 type InventoryItem = {
@@ -47,6 +52,8 @@ type InventoryItem = {
   stock: number;
   price: number;
   units: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
   category: string;
 };
 
@@ -80,7 +87,9 @@ function mapProductToPickerItem(product: InventoryProductRow): InventoryItem {
     name: product.name,
     stock: Number(product.current_stock ?? 0),
     price: Number(product.sale_price ?? 0),
-    units: [product.unit || 'PCS'],
+    units: getAvailableProductUnits(product.unit, product.secondary_unit),
+    secondaryUnit: product.secondary_unit ? getUnitCode(product.secondary_unit) : undefined,
+    conversionRate: product.conversion_rate ? Number(product.conversion_rate) : undefined,
     category: product.category_name || 'Uncategorized',
   };
 }
@@ -242,10 +251,13 @@ export default function EstimateQuotationScreen({ navigation, route }: any) {
           id: item.id,
           name: item.name,
           quantity: 1,
-          unit: item.units[0],
+          unit: item.units[0] || 'PCS',
           price: item.price,
           discount: 0,
           tax: 0,
+          units: item.units,
+          secondaryUnit: item.secondaryUnit,
+          conversionRate: item.conversionRate,
         },
       ];
     });
@@ -364,9 +376,20 @@ export default function EstimateQuotationScreen({ navigation, route }: any) {
 
         <View style={styles.lineGrid}>
           <TextInput style={styles.qtyInput} value={String(item.quantity)} onChangeText={(text) => updateQuoteItem(item.id, { quantity: parseFloat(text) || 0 })} keyboardType="numeric" allowFontScaling={false} />
-          <View style={styles.unitBox}>
+          <TouchableOpacity
+            style={styles.unitBox}
+            activeOpacity={item.units && item.units.length > 1 ? 0.7 : 1}
+            onPress={() => {
+              if (!item.units || item.units.length <= 1) return;
+              const nextUnit = item.unit === item.units[0] ? item.units[1] : item.units[0];
+              const nextPrice = item.secondaryUnit && item.conversionRate
+                ? convertUnitPrice(item.price, item.unit, nextUnit, item.secondaryUnit, item.conversionRate)
+                : item.price;
+              updateQuoteItem(item.id, { unit: nextUnit, price: nextPrice });
+            }}
+          >
             <Text style={styles.unitText} allowFontScaling={false}>{item.unit}</Text>
-          </View>
+          </TouchableOpacity>
           <TextInput style={styles.lineInput} value={String(item.price)} onChangeText={(text) => updateQuoteItem(item.id, { price: parseFloat(text) || 0 })} keyboardType="numeric" allowFontScaling={false} />
           <TextInput style={styles.lineInput} value={String(item.discount)} onChangeText={(text) => updateQuoteItem(item.id, { discount: parseFloat(text) || 0 })} keyboardType="numeric" allowFontScaling={false} />
         </View>

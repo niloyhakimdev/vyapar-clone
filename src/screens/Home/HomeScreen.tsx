@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Animated, Modal, ScrollView, View, StyleSheet, TouchableOpacity, Text, useWindowDimensions } from 'react-native';
+import { Alert, Animated, Modal, ScrollView, View, StyleSheet, TouchableOpacity, Text, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { createMaterialTopTabNavigator } from '@react-navigation/material-top-tabs';
 import type { MaterialTopTabBarProps } from '@react-navigation/material-top-tabs';
@@ -10,7 +10,7 @@ import { COLORS } from '../../constants/theme';
 import { BusinessLogo, businessDisplayName, businessMeta } from '../../components/BusinessIdentity';
 import { useBusinessProfileStore } from '../../store/useBusinessProfileStore';
 import { useAuthStore } from '../../store/useAuthStore';
-import { resolveThemeMode, useSettingsStore } from '../../store/useSettingsStore';
+import { getActiveRole, hasPermission, resolveThemeMode, useSettingsStore, PermissionKey } from '../../store/useSettingsStore';
 import { DashboardSummary, getDashboardSummary } from '../../services/ReportService';
 import { listLocalNotifications, markNotificationRead, type LocalNotificationRow } from '../../services/NotificationService';
 import { showOfflineOnlyMessage } from '../../services/ActionService';
@@ -174,7 +174,8 @@ export default function HomeScreen({ navigation }: any) {
   const { t } = useTranslation();
   const profile = useBusinessProfileStore((state) => state.profile);
   const companyId = useAuthStore((state) => state.companyId);
-  const themeMode = useSettingsStore((state) => state.settings.theme.mode);
+  const settings = useSettingsStore((state) => state.settings);
+  const themeMode = settings.theme.mode;
   const isDark = resolveThemeMode(themeMode) === 'dark';
   const businessName = businessDisplayName(profile);
   const profileMeta = businessMeta(profile);
@@ -203,52 +204,94 @@ export default function HomeScreen({ navigation }: any) {
     }, [companyId]),
   );
 
+  const checkPermission = (permission: PermissionKey, actionName: string): boolean => {
+    if (!hasPermission(settings, permission)) {
+      const activeRole = getActiveRole(settings);
+      Alert.alert(
+        'Access Restricted',
+        `Your current role (${activeRole?.name ?? 'Staff'}) does not have permission to ${actionName}. Contact your manager or owner.`
+      );
+      return false;
+    }
+    return true;
+  };
+
   const openSaleInvoice = () => {
+    if (!checkPermission('salesAccess', 'create sales invoices')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('SaleInvoice');
   };
 
   const openPaymentIn = () => {
+    if (!checkPermission('salesAccess', 'take payment-in')) return;
+    if (!checkPermission('createPermission', 'create payment entries')) return;
     navigation.navigate('PaymentIn');
   };
 
   const openPaymentOut = () => {
+    if (!checkPermission('purchaseAccess', 'make payment-out')) return;
+    if (!checkPermission('createPermission', 'create payment entries')) return;
     navigation.navigate('PaymentOut');
   };
 
   const openCreditNote = () => {
+    if (!checkPermission('salesAccess', 'create credit notes / sale returns')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('CreditNote');
   };
 
   const openSaleOrder = () => {
+    if (!checkPermission('salesAccess', 'create sale orders')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('SaleOrder', { documentType: 'sale_order' });
   };
 
   const openEstimateQuotation = () => {
+    if (!checkPermission('salesAccess', 'create quotation / estimates')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('EstimateQuotation');
   };
 
   const openDeliveryNote = () => {
+    if (!checkPermission('salesAccess', 'create delivery notes')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('DeliveryNote');
   };
 
   const openPurchase = () => {
+    if (!checkPermission('purchaseAccess', 'create purchase bills')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('Purchase');
   };
 
   const openDebitNote = () => {
+    if (!checkPermission('purchaseAccess', 'create debit notes / purchase returns')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('DebitNote');
   };
 
   const openPurchaseOrder = () => {
+    if (!checkPermission('purchaseAccess', 'create purchase orders')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('PurchaseOrder');
   };
 
   const openExpense = () => {
+    if (!checkPermission('expenseAccess', 'record expenses')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('Expense');
   };
 
   const openPartyTransfer = () => {
+    if (!checkPermission('partiesAccess', 'transfer party balances')) return;
+    if (!checkPermission('createPermission', 'create new entries')) return;
     navigation.navigate('PartyTransfer');
+  };
+
+  const openAddItem = () => {
+    if (!checkPermission('stockAccess', 'add inventory items')) return;
+    if (!checkPermission('createPermission', 'create items')) return;
+    navigation.navigate('AddItem');
   };
 
   const openNotifications = async () => {
@@ -332,6 +375,18 @@ export default function HomeScreen({ navigation }: any) {
   );
 
   const handleSummaryPress = (filter: DashboardFilter) => {
+    if (filter === 'sale') {
+      navigation.navigate('SalesReport');
+      return;
+    }
+    if (filter === 'purchase') {
+      navigation.navigate('PurchaseReport');
+      return;
+    }
+    if (filter === 'expense') {
+      navigation.navigate('ExpenseReport');
+      return;
+    }
     setDashboardFilter((current) => (current === filter ? 'all' : filter));
   };
 
@@ -374,6 +429,18 @@ export default function HomeScreen({ navigation }: any) {
     </View>
   );
 
+  const renderPartiesScreen = useCallback(() => (
+    <PartiesScreen navigation={navigation} dashboardFilter={dashboardFilter} />
+  ), [navigation, dashboardFilter]);
+
+  const renderTransactionsScreen = useCallback(() => (
+    <TransactionsScreen navigation={navigation} dashboardFilter={dashboardFilter} />
+  ), [navigation, dashboardFilter]);
+
+  const renderItemsScreen = useCallback(() => (
+    <ItemsScreen />
+  ), []);
+
   return (
     <SafeAreaView style={[styles.safeArea, isDark && styles.safeAreaDark]}>
       <CustomHeader />
@@ -396,23 +463,20 @@ export default function HomeScreen({ navigation }: any) {
             name="Parties" 
             options={{ tabBarLabel: t('tabs.parties') }} 
             listeners={{ focus: () => setActiveTab('Parties') }} 
-          >
-            {() => <PartiesScreen navigation={navigation} dashboardFilter={dashboardFilter} />}
-          </Tab.Screen>
+            children={renderPartiesScreen}
+          />
           <Tab.Screen 
             name="Transactions" 
             options={{ tabBarLabel: t('tabs.transactions') }} 
             listeners={{ focus: () => setActiveTab('Transactions') }} 
-          >
-            {() => <TransactionsScreen dashboardFilter={dashboardFilter} />}
-          </Tab.Screen>
+            children={renderTransactionsScreen}
+          />
           <Tab.Screen 
             name="Items" 
             options={{ tabBarLabel: t('tabs.items') }} 
             listeners={{ focus: () => setActiveTab('Items') }} 
-          >
-            {() => <ItemsScreen />}
-          </Tab.Screen>
+            children={renderItemsScreen}
+          />
         </Tab.Navigator>
 
         {activeTab !== 'Items' ? (
@@ -434,7 +498,7 @@ export default function HomeScreen({ navigation }: any) {
           </View>
         ) : (
           <View style={styles.itemsBottomBar}>
-            <TouchableOpacity style={styles.addItemBtn} onPress={() => navigation.navigate('AddItem')}>
+            <TouchableOpacity style={styles.addItemBtn} onPress={openAddItem}>
               <Ionicons name="add" size={24} color={COLORS.white} style={{ marginRight: 6 }} />
               <Text style={styles.btnText} allowFontScaling={false}>{t('home.add_item')}</Text>
             </TouchableOpacity>

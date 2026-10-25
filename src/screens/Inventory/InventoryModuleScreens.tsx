@@ -30,6 +30,7 @@ import {
   saveProductCategory,
 } from '../../services/InventoryQueryService';
 import { exportAndShareReport, exportReport } from '../../services/ActionService';
+import { formatUnitConversion, getUnitCode } from '../../utils/unitConversion';
 
 type StockStatus = 'all' | 'in_stock' | 'low_stock' | 'out_of_stock';
 
@@ -43,6 +44,10 @@ type InventoryItem = {
   stock: number;
   minStock: number;
   unit: string;
+  secondaryUnit?: string;
+  conversionRate?: number;
+  location?: string;
+  description?: string;
 };
 
 type UnitRow = {
@@ -72,6 +77,10 @@ const mapProduct = (row: InventoryProductRow): InventoryItem => ({
   stock: Number(row.current_stock ?? 0),
   minStock: Number(row.low_stock_qty ?? 0),
   unit: row.unit || 'PCS',
+  secondaryUnit: row.secondary_unit ? getUnitCode(row.secondary_unit) : undefined,
+  conversionRate: row.conversion_rate ? Number(row.conversion_rate) : undefined,
+  location: row.location || undefined,
+  description: row.description || undefined,
 });
 
 const mapUnit = (row: InventoryUnitRow): UnitRow => ({
@@ -184,6 +193,7 @@ export function InventoryItemsListScreen({ navigation }: any) {
           </View>
           <Text style={styles.stockText} allowFontScaling={false}>
             {t('inventory_module.stock')}: {item.stock} {item.unit}
+            {item.secondaryUnit && item.conversionRate ? ` (${(item.stock * item.conversionRate).toFixed(1).replace(/\.0$/, '')} ${item.secondaryUnit})` : ''}
           </Text>
         </View>
         <View style={styles.itemActions}>

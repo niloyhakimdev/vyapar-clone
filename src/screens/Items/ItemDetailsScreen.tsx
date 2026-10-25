@@ -1,5 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import {
+  Image,
   ScrollView,
   StyleSheet,
   Text,
@@ -15,14 +16,27 @@ import { useAuthStore } from '../../store/useAuthStore';
 import { getProductDetails } from '../../services/InventoryQueryService';
 import { exportAndShareReport } from '../../services/ActionService';
 
+import { getUnitCode, formatUnitConversion } from '../../utils/unitConversion';
+
 type ItemDetails = {
   id?: string;
   name?: string;
   code?: string;
+  sku?: string | null;
+  barcode?: string | null;
   unit?: string;
+  secondary_unit?: string | null;
+  conversion_rate?: number | null;
   salePrice?: number;
   purchasePrice?: number;
   stock?: number;
+  opening_stock_value?: number;
+  low_stock_qty?: number;
+  location?: string | null;
+  description?: string | null;
+  image_uri?: string | null;
+  category_id?: string | null;
+  category_name?: string | null;
   categoryKey?: string;
 };
 
@@ -54,10 +68,21 @@ export default function ItemDetailsScreen({ navigation, route }: any) {
             id: details.product.id,
             name: details.product.name,
             code: details.product.sku || details.product.barcode || undefined,
+            sku: details.product.sku,
+            barcode: details.product.barcode,
             unit: details.product.unit,
+            secondary_unit: details.product.secondary_unit,
+            conversion_rate: details.product.conversion_rate,
             salePrice: Number(details.product.sale_price ?? 0),
             purchasePrice: Number(details.product.purchase_price ?? 0),
             stock: Number(details.product.current_stock ?? 0),
+            opening_stock_value: Number(details.product.opening_stock_value ?? 0),
+            low_stock_qty: Number(details.product.low_stock_qty ?? 0),
+            location: details.product.location,
+            description: details.product.description,
+            image_uri: details.product.image_uri,
+            category_id: details.product.category_id,
+            category_name: details.product.category_name,
           });
           setStockTransactions(details.movements.map((movement) => {
             const qty = Number(movement.qty_in || movement.qty_out || 0);
@@ -81,10 +106,15 @@ export default function ItemDetailsScreen({ navigation, route }: any) {
   );
 
   const itemName = item.name || t('item.item_details');
-  const unitLabel = item.unit || t('item.unit_short.piece');
+  const unitLabel = item.unit ? getUnitCode(item.unit) : 'PCS';
+  const secondaryUnitLabel = item.secondary_unit ? getUnitCode(item.secondary_unit) : null;
+  const convRate = item.conversion_rate && Number(item.conversion_rate) > 0 ? Number(item.conversion_rate) : 1;
+  const hasConversion = !!secondaryUnitLabel && secondaryUnitLabel !== unitLabel && convRate > 1;
+
   const salePrice = Number(item.salePrice || 0);
   const purchasePrice = Number(item.purchasePrice || 0);
   const currentStock = Number(item.stock || 0);
+  const secondaryStock = currentStock * convRate;
   const stockValue = purchasePrice * currentStock;
   const itemCode = item.code || `ITM-${item.id || '001'}`;
 
@@ -92,12 +122,20 @@ export default function ItemDetailsScreen({ navigation, route }: any) {
     navigation.navigate('AddItem', { mode: 'edit', item });
   };
 
-  const renderMetric = (label: string, value: string, tone?: 'green') => (
+  const renderMetric = (label: string, value: string, tone?: 'green' | 'blue') => (
     <View style={styles.metricBox}>
       <Text style={styles.metricLabel} numberOfLines={1} allowFontScaling={false}>
         {label}
       </Text>
-      <Text style={[styles.metricValue, tone === 'green' && styles.greenValue]} numberOfLines={1} allowFontScaling={false}>
+      <Text
+        style={[
+          styles.metricValue,
+          tone === 'green' && styles.greenValue,
+          tone === 'blue' && { color: '#087EA3' },
+        ]}
+        numberOfLines={1}
+        allowFontScaling={false}
+      >
         {value}
       </Text>
     </View>
@@ -130,14 +168,18 @@ export default function ItemDetailsScreen({ navigation, route }: any) {
         <View style={styles.summaryCard}>
           <View style={styles.cardHeader}>
             <View style={styles.itemAvatar}>
-              <Ionicons name="cube-outline" size={20} color="#087EA3" />
+              {item.image_uri ? (
+                <Image source={{ uri: item.image_uri }} style={styles.itemAvatarImage} />
+              ) : (
+                <Ionicons name="cube-outline" size={20} color="#087EA3" />
+              )}
             </View>
             <View style={styles.cardTitleWrap}>
               <Text style={styles.itemName} numberOfLines={1} allowFontScaling={false}>
                 {itemName}
               </Text>
               <Text style={styles.itemMeta} numberOfLines={1} allowFontScaling={false}>
-                {itemCode}
+                {itemCode} {item.category_name ? `• ${item.category_name}` : ''}
               </Text>
             </View>
             <View style={styles.stockPill}>
@@ -151,8 +193,15 @@ export default function ItemDetailsScreen({ navigation, route }: any) {
             {renderMetric(t('item.sale_price'), formatMoney(salePrice))}
             {renderMetric(t('item.purchase_price'), formatMoney(purchasePrice))}
             {renderMetric(t('items.in_stock'), `${currentStock.toFixed(1)} ${unitLabel}`, 'green')}
+            {hasConversion
+              ? renderMetric(t('item.secondary_stock'), `${secondaryStock.toFixed(1)} ${secondaryUnitLabel}`, 'blue')
+              : null}
+            {hasConversion
+              ? renderMetric(t('item.unit_conversion'), `1 ${unitLabel} = ${convRate} ${secondaryUnitLabel}`, 'blue')
+              : null}
             {renderMetric(t('item.stock_value'), formatMoney(stockValue))}
             {renderMetric(t('item.item_code'), itemCode)}
+            {item.location ? renderMetric('Location', item.location) : null}
           </View>
         </View>
 
@@ -264,13 +313,19 @@ const styles = StyleSheet.create({
     marginBottom: 14,
   },
   itemAvatar: {
-    width: 38,
-    height: 38,
+    width: 44,
+    height: 44,
     borderRadius: 11,
     backgroundColor: '#EAF6FF',
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: 10,
+    overflow: 'hidden',
+  },
+  itemAvatarImage: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 11,
   },
   cardTitleWrap: { flex: 1, minWidth: 0 },
   itemName: {

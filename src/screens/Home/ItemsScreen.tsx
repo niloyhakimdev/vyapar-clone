@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from 'react';
 import {
   FlatList,
+  Image,
   Modal,
   Share,
   StyleSheet,
@@ -24,7 +25,10 @@ type ItemRow = {
   purchasePrice: number;
   stock: number;
   unit?: string;
+  secondary_unit?: string | null;
+  conversion_rate?: number | null;
   category?: string | null;
+  image_uri?: string | null;
 };
 
 const formatMoney = (amount: number) => `\u09F3 ${amount.toFixed(2)}`;
@@ -50,7 +54,10 @@ export default function ItemsScreen() {
             purchasePrice: Number(row.purchase_price ?? 0),
             stock: Number(row.current_stock ?? 0),
             unit: row.unit,
+            secondary_unit: row.secondary_unit,
+            conversion_rate: row.conversion_rate,
             category: row.category_name ?? null,
+            image_uri: row.image_uri ?? null,
           })));
         })
         .catch((error) => {
@@ -77,59 +84,79 @@ export default function ItemsScreen() {
     setShareItem(null);
   };
 
-  const renderItem = ({ item }: { item: ItemRow }) => (
-    <TouchableOpacity
-      style={styles.itemRow}
-      activeOpacity={0.84}
-      onPress={() =>
-        navigation.navigate('ItemDetails', {
-          item: {
-            id: item.id,
-            name: item.name,
-            salePrice: item.salePrice,
-            purchasePrice: item.purchasePrice,
-            stock: item.stock,
-            unit: item.unit ?? '',
-            category: item.category ?? '',
-          },
-        })
-      }
-    >
-      <View style={styles.rowHeader}>
-        <View style={styles.nameWrap}>
-          <Text style={styles.itemName} numberOfLines={1} allowFontScaling={false}>
-            {item.name}
-          </Text>
-          {item.unit ? (
-            <View style={styles.unitBadge}>
-              <Text style={styles.unitText} allowFontScaling={false}>{item.unit}</Text>
-            </View>
+  const renderItem = ({ item }: { item: ItemRow }) => {
+    const hasConversion = !!item.secondary_unit && item.secondary_unit !== item.unit && Number(item.conversion_rate) > 1;
+    const secondaryStock = hasConversion ? item.stock * Number(item.conversion_rate) : 0;
+
+    return (
+      <TouchableOpacity
+        style={styles.itemRow}
+        activeOpacity={0.84}
+        onPress={() =>
+          navigation.navigate('ItemDetails', {
+            item: {
+              id: item.id,
+              name: item.name,
+              salePrice: item.salePrice,
+              purchasePrice: item.purchasePrice,
+              stock: item.stock,
+              unit: item.unit ?? '',
+              secondary_unit: item.secondary_unit,
+              conversion_rate: item.conversion_rate,
+              category: item.category ?? '',
+              image_uri: item.image_uri,
+            },
+          })
+        }
+      >
+        <View style={styles.rowHeader}>
+          {item.image_uri ? (
+            <Image source={{ uri: item.image_uri }} style={styles.itemThumb} />
           ) : null}
+          <View style={styles.nameWrap}>
+            <Text style={styles.itemName} numberOfLines={1} allowFontScaling={false}>
+              {item.name}
+            </Text>
+            {item.unit ? (
+              <View style={styles.unitBadge}>
+                <Text style={styles.unitText} allowFontScaling={false}>
+                  {hasConversion ? `1 ${item.unit} = ${item.conversion_rate} ${item.secondary_unit}` : item.unit}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          <TouchableOpacity style={styles.shareButton} activeOpacity={0.75} onPress={() => setShareItem(item)}>
+            <Ionicons name="arrow-redo" size={24} color="#8D92A0" />
+          </TouchableOpacity>
         </View>
 
-        <TouchableOpacity style={styles.shareButton} activeOpacity={0.75} onPress={() => setShareItem(item)}>
-          <Ionicons name="arrow-redo" size={24} color="#8D92A0" />
-        </TouchableOpacity>
-      </View>
+        <View style={styles.detailsRow}>
+          <View style={styles.detailCol}>
+            <Text style={styles.label} allowFontScaling={false}>{t('items.sale_price')}</Text>
+            <Text style={styles.amount} allowFontScaling={false}>{formatMoney(item.salePrice)}</Text>
+          </View>
 
-      <View style={styles.detailsRow}>
-        <View style={styles.detailCol}>
-          <Text style={styles.label} allowFontScaling={false}>{t('items.sale_price')}</Text>
-          <Text style={styles.amount} allowFontScaling={false}>{formatMoney(item.salePrice)}</Text>
-        </View>
+          <View style={styles.detailCol}>
+            <Text style={styles.label} allowFontScaling={false}>{t('items.purchase_price')}</Text>
+            <Text style={styles.amount} allowFontScaling={false}>{formatMoney(item.purchasePrice)}</Text>
+          </View>
 
-        <View style={styles.detailCol}>
-          <Text style={styles.label} allowFontScaling={false}>{t('items.purchase_price')}</Text>
-          <Text style={styles.amount} allowFontScaling={false}>{formatMoney(item.purchasePrice)}</Text>
+          <View style={styles.stockCol}>
+            <Text style={styles.label} allowFontScaling={false}>{t('items.in_stock')}</Text>
+            <Text style={styles.stockText} allowFontScaling={false}>
+              {item.stock.toFixed(1)} {item.unit || ''}
+            </Text>
+            {hasConversion ? (
+              <Text style={{ fontSize: 11, color: '#087EA3', fontWeight: '600' }} allowFontScaling={false}>
+                ({secondaryStock.toFixed(0)} {item.secondary_unit})
+              </Text>
+            ) : null}
+          </View>
         </View>
-
-        <View style={styles.stockCol}>
-          <Text style={styles.label} allowFontScaling={false}>{t('items.in_stock')}</Text>
-          <Text style={styles.stockText} allowFontScaling={false}>{item.stock.toFixed(1)}</Text>
-        </View>
-      </View>
-    </TouchableOpacity>
-  );
+      </TouchableOpacity>
+    );
+  };
 
   return (
     <View style={styles.container}>
@@ -205,8 +232,15 @@ const styles = StyleSheet.create({
   },
   rowHeader: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
+  },
+  itemThumb: {
+    width: 38,
+    height: 38,
+    borderRadius: 8,
+    marginRight: 10,
+    backgroundColor: '#E5E7EB',
   },
   nameWrap: {
     flex: 1,

@@ -20,7 +20,7 @@ import { repositories } from '../../repositories/Repositories';
 import { useAuthStore } from '../../store/useAuthStore';
 import TransactionActionModal from '../../components/TransactionActionModal';
 import { exportAndPrintReport, exportAndShareReport, showOfflineOnlyMessage } from '../../services/ActionService';
-import { getPartyLedger, type RecentTransactionRow } from '../../services/ReportService';
+import { calculatePartyLedgerEntry, getPartyLedger, reconcilePartyBalance, type RecentTransactionRow } from '../../services/ReportService';
 
 type TxnKind = 'payment_in' | 'sale' | 'purchase' | 'sale_return' | 'purchase_return' | 'payment_out' | 'sale_order' | 'purchase_order' | 'estimate' | 'delivery_note';
 type BalanceKey = 'unused' | 'balance';
@@ -28,6 +28,8 @@ type StatusKey = 'paid' | 'partial' | 'unadjusted';
 
 type PartyTransaction = {
   id: string;
+  rawId: string;
+  kind: 'invoice' | 'payment' | 'expense' | 'cash';
   type: TxnKind;
   invoiceNo: string;
   date: string;
@@ -35,6 +37,8 @@ type PartyTransaction = {
   balanceKey: BalanceKey;
   balance: string;
   status: StatusKey;
+  paidAmount?: string;
+  balanceDue?: string;
 };
 
 type PartyKind = 'customer' | 'supplier';
@@ -47,6 +51,7 @@ type PartyDetailsData = {
   address: string;
   balance: number;
   balanceType: 'receivable' | 'payable' | 'zero';
+  creditLimit?: number;
 };
 
 const money = (amount: number) =>
@@ -57,6 +62,16 @@ const money = (amount: number) =>
 
 function mapStoredParty(row: DbRow, kind: PartyKind): PartyDetailsData {
   const signedBalance = Number(row.current_balance ?? row.opening_balance ?? 0) || 0;
+  const balanceType =
+    signedBalance === 0
+      ? 'zero'
+      : kind === 'supplier'
+      ? signedBalance > 0
+        ? 'payable'
+        : 'receivable'
+      : signedBalance > 0
+      ? 'receivable'
+      : 'payable';
   return {
     id: String(row.id),
     kind,
@@ -65,7 +80,8 @@ function mapStoredParty(row: DbRow, kind: PartyKind): PartyDetailsData {
     email: row.email ? String(row.email) : undefined,
     address: String(row.address ?? ''),
     balance: Math.abs(signedBalance),
-    balanceType: signedBalance === 0 ? 'zero' : signedBalance < 0 || kind === 'supplier' ? 'payable' : 'receivable',
+    balanceType,
+    creditLimit: Number(row.credit_limit ?? 0) || 0,
   };
 }
 
@@ -87,20 +103,29 @@ function normalizeTransactionType(row: RecentTransactionRow): TxnKind {
   return supported.includes(row.type as TxnKind) ? row.type as TxnKind : 'sale';
 }
 
-function mapPartyTransactions(rows: RecentTransactionRow[]) {
-  let balance = 0;
+function mapPartyTransactions(
+  rows: RecentTransactionRow[],
+  kind: PartyKind = 'customer',
+  openingBalance = 0,
+) {
+  let runningBalance = openingBalance;
   const chronological = [...rows].reverse().map((row) => {
     const amount = Number(row.amount ?? 0);
-    balance += row.direction === 'out' ? -amount : amount;
+    const { delta } = calculatePartyLedgerEntry(row, kind);
+    runningBalance += delta;
     return {
-      id: row.id,
+      id: `${row.kind}-${row.id}`,
+      rawId: row.id,
+      kind: row.kind,
       type: normalizeTransactionType(row),
       invoiceNo: row.title || row.type,
       date: formatDate(row.date),
       total: money(amount),
+      paidAmount: row.paid_amount && Number(row.paid_amount) > 0 ? money(Number(row.paid_amount)) : undefined,
+      balanceDue: row.balance_due !== undefined ? money(Number(row.balance_due)) : undefined,
       balanceKey: 'balance',
-      balance: money(balance),
-      status: row.status === 'paid' ? 'paid' : row.status === 'partial' ? 'partial' : 'unadjusted',
+      balance: money(Math.abs(runningBalance)),
+      status: (row.status === 'paid' ? 'paid' : row.status === 'partial' ? 'partial' : 'unadjusted') as StatusKey,
     } satisfies PartyTransaction;
   });
   return chronological.reverse();
@@ -117,31 +142,10 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
   const [quickActionVisible, setQuickActionVisible] = useState(false);
   const [transactions, setTransactions] = useState<PartyTransaction[]>([]);
   const [transactionQuery, setTransactionQuery] = useState('');
+  type PartyTxnFilterKey = 'all' | 'sale' | 'purchase' | 'payment' | 'return' | 'due';
+  const [partyTxnFilter, setPartyTxnFilter] = useState<PartyTxnFilterKey>('all');
+  const [txnFilterModalVisible, setTxnFilterModalVisible] = useState(false);
   const isSupplier = party?.kind === 'supplier';
-
-  useEffect(() => {
-    let mounted = true;
-    const loadParty = async () => {
-      if (routeParty) {
-        setParty(routeParty);
-        return;
-      }
-      if (!companyId || !partyId) return;
-      const kinds: PartyKind[] = routePartyKind ? [routePartyKind] : ['customer', 'supplier'];
-      for (const kind of kinds) {
-        const repository = kind === 'customer' ? repositories.customers : repositories.suppliers;
-        const row = await repository.findById(partyId);
-        if (row && String(row.company_id) === companyId && Number(row.is_deleted ?? 0) === 0) {
-          if (mounted) setParty(mapStoredParty(row, kind));
-          return;
-        }
-      }
-    };
-    void loadParty();
-    return () => {
-      mounted = false;
-    };
-  }, [companyId, partyId, routeParty, routePartyKind]);
 
   useFocusEffect(
     useCallback(() => {
@@ -150,17 +154,49 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
         setTransactions([]);
         return undefined;
       }
-      getPartyLedger(companyId, partyId)
-        .then((rows) => {
-          if (mounted) setTransactions(mapPartyTransactions(rows));
-        })
-        .catch(() => {
+
+      const loadData = async () => {
+        try {
+          await reconcilePartyBalance(companyId, partyId);
+
+          const kinds: PartyKind[] = routePartyKind
+            ? [routePartyKind, routePartyKind === 'customer' ? 'supplier' : 'customer']
+            : ['customer', 'supplier'];
+          let freshParty: PartyDetailsData | null = null;
+          let actualKind: PartyKind = routePartyKind || 'customer';
+          let initialOpeningBalance = 0;
+
+          for (const kind of kinds) {
+            const repository = kind === 'customer' ? repositories.customers : repositories.suppliers;
+            const row = await repository.findById(partyId);
+            if (row && String(row.company_id) === companyId && Number(row.is_deleted ?? 0) === 0) {
+              freshParty = mapStoredParty(row, kind);
+              actualKind = kind;
+              initialOpeningBalance = Number(row.opening_balance ?? 0);
+              break;
+            }
+          }
+
+          if (mounted && freshParty) {
+            setParty(freshParty);
+          }
+
+          const rows = await getPartyLedger(companyId, partyId);
+          if (mounted) {
+            setTransactions(mapPartyTransactions(rows, actualKind, initialOpeningBalance));
+          }
+        } catch (error) {
+          console.warn('Failed to load party details', error);
           if (mounted) setTransactions([]);
-        });
+        }
+      };
+
+      void loadData();
+
       return () => {
         mounted = false;
       };
-    }, [companyId, partyId]),
+    }, [companyId, partyId, routePartyKind]),
   );
 
   const partyPayload = {
@@ -172,11 +208,29 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
 
   const filteredTransactions = useMemo(() => {
     const query = transactionQuery.trim().toLowerCase();
-    if (!query) return transactions;
-    return transactions.filter((item) =>
-      [item.invoiceNo, item.date, item.total, item.balance, item.type].some((value) => value.toLowerCase().includes(query)),
-    );
-  }, [transactionQuery, transactions]);
+    return transactions.filter((item) => {
+      const matchesQuery =
+        !query ||
+        [item.invoiceNo, item.date, item.total, item.balance, item.type].some((value) =>
+          value.toLowerCase().includes(query),
+        );
+
+      let matchesFilter = true;
+      if (partyTxnFilter === 'sale') {
+        matchesFilter = item.type === 'sale';
+      } else if (partyTxnFilter === 'purchase') {
+        matchesFilter = item.type === 'purchase';
+      } else if (partyTxnFilter === 'payment') {
+        matchesFilter = item.kind === 'payment' || item.type === 'payment_in' || item.type === 'payment_out';
+      } else if (partyTxnFilter === 'return') {
+        matchesFilter = item.type === 'sale_return' || item.type === 'purchase_return';
+      } else if (partyTxnFilter === 'due') {
+        matchesFilter = item.status === 'unadjusted' || item.status === 'partial';
+      }
+
+      return matchesQuery && matchesFilter;
+    });
+  }, [partyTxnFilter, transactionQuery, transactions]);
 
   const openSaleInvoice = () => {
     navigation.navigate('SaleInvoice', {
@@ -276,11 +330,19 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
   };
 
   const openStatement = () => {
-    navigation.navigate('PartyStatement', { partyId: party?.id ?? partyId, partyName: party?.name ?? route?.params?.partyName });
+    navigation.navigate('PartyStatement', {
+      partyId: party?.id ?? partyId,
+      partyName: party?.name ?? route?.params?.partyName,
+      partyKind: party?.kind ?? routePartyKind,
+    });
   };
 
   const openLedger = () => {
-    navigation.navigate('PartyLedger', { partyId: party?.id ?? partyId, partyName: party?.name ?? route?.params?.partyName });
+    navigation.navigate('PartyLedger', {
+      partyId: party?.id ?? partyId,
+      partyName: party?.name ?? route?.params?.partyName,
+      partyKind: party?.kind ?? routePartyKind,
+    });
   };
 
   const openWhatsApp = async () => {
@@ -291,21 +353,52 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
     await Linking.openURL(`https://wa.me/${party.phone.replace(/[^\d]/g, '')}`);
   };
 
+  const handleTransactionPress = (item: PartyTransaction) => {
+    if (item.kind === 'payment') {
+      if (item.type === 'payment_out') {
+        navigation.navigate('PaymentOutDetails', { paymentId: item.rawId });
+      } else {
+        navigation.navigate('PaymentInDetails', { paymentId: item.rawId });
+      }
+    } else if (item.type === 'purchase') {
+      navigation.navigate('PurchaseDetails', { purchaseId: item.rawId, invoiceId: item.rawId });
+    } else if (item.type === 'sale') {
+      navigation.navigate('InvoicePreview', { saleId: item.rawId, invoiceId: item.rawId });
+    } else if (item.type === 'sale_order') {
+      navigation.navigate('SaleOrderPreview', { orderId: item.rawId, invoiceId: item.rawId });
+    } else if (item.type === 'estimate') {
+      navigation.navigate('EstimatePreview', { estimateId: item.rawId, invoiceId: item.rawId });
+    } else if (item.type === 'delivery_note') {
+      navigation.navigate('DeliveryNotePreview', { deliveryId: item.rawId, invoiceId: item.rawId });
+    }
+  };
+
   const renderTransaction = ({ item }: { item: PartyTransaction }) => {
     const statusColor = getStatusColor(item.status);
 
     return (
-      <View style={styles.transactionCard}>
+      <TouchableOpacity
+        style={styles.transactionCard}
+        activeOpacity={0.82}
+        onPress={() => handleTransactionPress(item)}
+      >
         <View style={styles.transactionHeader}>
           <View style={styles.transactionTitleWrap}>
-            <Text style={styles.transactionTitle} numberOfLines={1} allowFontScaling={false}>
-              {t(`transactions.types.${item.type}`)}
-            </Text>
-            <View style={[styles.statusBadge, { backgroundColor: statusColor.bg }]}>
-              <Text style={[styles.statusText, { color: statusColor.text }]} allowFontScaling={false}>
-                {t(`party_details.status.${item.status}`)}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Text style={styles.transactionTitle} numberOfLines={1} allowFontScaling={false}>
+                {t(`transactions.types.${item.type}`)}
               </Text>
+              <View style={[styles.statusBadge, { backgroundColor: statusColor.bg }]}>
+                <Text style={[styles.statusText, { color: statusColor.text }]} allowFontScaling={false}>
+                  {t(`party_details.status.${item.status}`)}
+                </Text>
+              </View>
             </View>
+            {item.paidAmount ? (
+              <Text style={styles.paidSubtext} allowFontScaling={false}>
+                {isSupplier ? t('purchase.paid_amount') || 'Paid' : t('sale.received') || 'Received'}: {item.paidAmount}
+              </Text>
+            ) : null}
           </View>
 
           <View style={styles.invoiceBlock}>
@@ -337,7 +430,7 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
             </TouchableOpacity>
           </View>
         </View>
-      </View>
+      </TouchableOpacity>
     );
   };
 
@@ -364,6 +457,7 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
                 balanceType: party?.balanceType === 'payable' ? 'payable' : 'receivable',
                 billingAddress: party?.address ?? '',
                 email: party?.email ?? '',
+                creditLimit: party?.creditLimit,
               },
             })
           }
@@ -403,16 +497,70 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
                 </View>
 
                 <View style={styles.balanceInfo}>
-                  <View style={styles.payableRow}>
-                    <View style={styles.payableIcon}>
-                      <Ionicons name="arrow-up" size={13} color="#D13D65" />
-                    </View>
-                    <Text style={styles.payableText} numberOfLines={1} allowFontScaling={false}>
-                      {party?.balanceType === 'receivable' ? t('party_details.receivable') : t('party_details.payable')}: {money(party?.balance ?? 0)}
+                  <View
+                    style={[
+                      styles.payableBadge,
+                      party?.balanceType === 'receivable' && { backgroundColor: '#E6F8EF' },
+                      party?.balanceType === 'payable' && { backgroundColor: '#FDECF3' },
+                      party?.balanceType === 'zero' && { backgroundColor: '#EEF2F8' },
+                    ]}
+                  >
+                    <Ionicons
+                      name={party?.balanceType === 'zero' ? 'checkmark-circle' : party?.balanceType === 'receivable' ? 'arrow-down-circle' : 'arrow-up-circle'}
+                      size={13}
+                      color={party?.balanceType === 'zero' ? '#667085' : party?.balanceType === 'receivable' ? '#15996D' : '#D13D65'}
+                    />
+                    <Text
+                      style={[
+                        styles.payableBadgeText,
+                        party?.balanceType === 'receivable' && { color: '#15996D' },
+                        party?.balanceType === 'payable' && { color: '#D13D65' },
+                        party?.balanceType === 'zero' && { color: '#667085' },
+                      ]}
+                      allowFontScaling={false}
+                    >
+                      {party?.balanceType === 'zero'
+                        ? t('party_details.settled') || 'Settled'
+                        : party?.balanceType === 'receivable'
+                        ? t('party_details.receivable')
+                        : t('party_details.payable')}
                     </Text>
                   </View>
-                  <Text style={styles.creditLimit} allowFontScaling={false}>
-                    {t('party_details.no_credit_limit')}
+
+                  <Text
+                    style={[
+                      styles.balanceAmountLarge,
+                      party?.balanceType === 'receivable' && { color: '#15996D' },
+                      party?.balanceType === 'payable' && { color: '#D13D65' },
+                      party?.balanceType === 'zero' && { color: '#667085' },
+                    ]}
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.7}
+                    allowFontScaling={false}
+                  >
+                    {money(party?.balance ?? 0)}
+                  </Text>
+
+                  <Text
+                    style={[
+                      styles.creditLimit,
+                      Boolean(
+                        party?.creditLimit &&
+                        party.creditLimit > 0 &&
+                        party.balanceType === 'receivable' &&
+                        party.balance > party.creditLimit,
+                      ) && styles.creditLimitExceeded,
+                    ]}
+                    allowFontScaling={false}
+                  >
+                    {party?.creditLimit && party.creditLimit > 0
+                      ? `${t('party.credit_limit')}: ${money(party.creditLimit)}${
+                          party.balanceType === 'receivable' && party.balance > party.creditLimit
+                            ? ` (${t('party.credit_limit_exceeded') || 'Exceeded'})`
+                            : ''
+                        }`
+                      : t('party_details.no_credit_limit')}
                   </Text>
                 </View>
               </View>
@@ -447,8 +595,16 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
                 allowFontScaling={false}
               />
               <View style={styles.searchDivider} />
-              <TouchableOpacity style={styles.filterButton} onPress={() => setTransactionQuery('')}>
-                <Ionicons name="filter-outline" size={23} color="#0078B8" />
+              <TouchableOpacity
+                style={[styles.filterButton, partyTxnFilter !== 'all' && styles.filterButtonActive]}
+                onPress={() => setTxnFilterModalVisible(true)}
+              >
+                <Ionicons
+                  name="filter-outline"
+                  size={23}
+                  color={partyTxnFilter !== 'all' ? '#0078B8' : '#888F9B'}
+                />
+                {partyTxnFilter !== 'all' ? <View style={styles.activeFilterDot} /> : null}
               </TouchableOpacity>
             </View>
           </>
@@ -502,6 +658,84 @@ export default function PartyDetailsScreen({ navigation, route }: any) {
       </Modal>
 
       <TransactionActionModal visible={quickActionVisible} onClose={() => setQuickActionVisible(false)} onAction={handleQuickAction} />
+
+      <Modal
+        visible={txnFilterModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setTxnFilterModalVisible(false)}
+      >
+        <TouchableOpacity
+          activeOpacity={1}
+          style={styles.overlay}
+          onPress={() => setTxnFilterModalVisible(false)}
+        >
+          <TouchableWithoutFeedback>
+            <View style={styles.filterSheet}>
+              <View style={styles.sheetHeader}>
+                <Text style={styles.sheetTitle} allowFontScaling={false}>
+                  {t('transactions.filter_title') || 'Filter Transactions'}
+                </Text>
+                <TouchableOpacity
+                  style={styles.sheetClose}
+                  onPress={() => setTxnFilterModalVisible(false)}
+                >
+                  <Ionicons name="close" size={24} color="#9294A5" />
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.filterOptionList}>
+                {[
+                  { key: 'all' as PartyTxnFilterKey, label: t('common.all') || 'All Transactions' },
+                  { key: 'sale' as PartyTxnFilterKey, label: t('transactions.types.sale') || 'Sales / Invoices' },
+                  { key: 'purchase' as PartyTxnFilterKey, label: t('transactions.types.purchase') || 'Purchases' },
+                  { key: 'payment' as PartyTxnFilterKey, label: t('transactions.filters.payment_in') || 'Payments (In/Out)' },
+                  { key: 'due' as PartyTxnFilterKey, label: t('transactions.due') || 'Due / Unsettled Only' },
+                  { key: 'return' as PartyTxnFilterKey, label: t('transactions.return') || 'Returns (Credit/Debit Notes)' },
+                ].map((opt) => {
+                  const selected = partyTxnFilter === opt.key;
+                  return (
+                    <TouchableOpacity
+                      key={opt.key}
+                      style={styles.filterOptionRow}
+                      activeOpacity={0.7}
+                      onPress={() => {
+                        setPartyTxnFilter(opt.key);
+                        setTxnFilterModalVisible(false);
+                      }}
+                    >
+                      <View style={[styles.filterCheckbox, selected && styles.filterCheckboxSelected]}>
+                        {selected ? <Ionicons name="checkmark" size={15} color={COLORS.white} /> : null}
+                      </View>
+                      <Text style={styles.filterOptionText} allowFontScaling={false}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <View style={styles.filterActionRow}>
+                <TouchableOpacity
+                  style={styles.filterClearBtn}
+                  onPress={() => {
+                    setPartyTxnFilter('all');
+                    setTxnFilterModalVisible(false);
+                  }}
+                >
+                  <Text style={styles.filterClearText} allowFontScaling={false}>{t('common.clear') || 'Clear'}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.filterApplyBtn}
+                  onPress={() => setTxnFilterModalVisible(false)}
+                >
+                  <Text style={styles.filterApplyText} allowFontScaling={false}>{t('common.apply') || 'Apply'}</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </TouchableWithoutFeedback>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -583,33 +817,38 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   balanceInfo: {
-    flex: 1.15,
+    flex: 1.25,
     alignItems: 'flex-end',
+    justifyContent: 'center',
   },
-  payableRow: {
+  payableBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    maxWidth: '100%',
-  },
-  payableIcon: {
-    width: 24,
-    height: 24,
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
     borderRadius: 12,
-    backgroundColor: '#FDECF3',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 7,
+    backgroundColor: '#EEF2F8',
+    marginBottom: 4,
   },
-  payableText: {
-    color: '#C93663',
-    fontSize: 14,
+  payableBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  balanceAmountLarge: {
+    fontSize: 19,
     fontWeight: '800',
-    flexShrink: 1,
+    letterSpacing: 0.2,
   },
   creditLimit: {
-    color: COLORS.textDark,
+    color: '#667085',
     fontSize: 12,
-    marginTop: 8,
+    marginTop: 6,
+    fontWeight: '600',
+  },
+  creditLimitExceeded: {
+    color: '#D13D65',
+    fontWeight: '700',
   },
   summaryActions: {
     minHeight: 58,
@@ -799,11 +1038,12 @@ const styles = StyleSheet.create({
   },
   actionBtn: {
     flex: 1,
-    maxWidth: '38%',
+    maxWidth: '41%',
     height: 48,
     borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 8,
     elevation: 4,
     shadowColor: '#000',
     shadowOpacity: 0.18,
@@ -827,8 +1067,14 @@ const styles = StyleSheet.create({
   },
   btnText: {
     color: COLORS.white,
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: 'bold',
+  },
+  paidSubtext: {
+    fontSize: 11,
+    color: '#039855',
+    fontWeight: '600',
+    marginTop: 3,
   },
   overlay: {
     flex: 1,
@@ -874,6 +1120,88 @@ const styles = StyleSheet.create({
   moreActionText: {
     color: COLORS.textDark,
     fontSize: 16,
+    fontWeight: '700',
+  },
+  filterButtonActive: {
+    backgroundColor: '#EAF6FF',
+    borderRadius: 8,
+  },
+  activeFilterDot: {
+    position: 'absolute',
+    top: 2,
+    right: 2,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#EF4444',
+  },
+  filterSheet: {
+    backgroundColor: COLORS.white,
+    borderTopLeftRadius: 18,
+    borderTopRightRadius: 18,
+    paddingTop: 20,
+    paddingBottom: 24,
+  },
+  filterOptionList: {
+    paddingHorizontal: 22,
+    paddingTop: 10,
+  },
+  filterOptionRow: {
+    minHeight: 46,
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderBottomWidth: 1,
+    borderBottomColor: '#F3F4F6',
+  },
+  filterCheckbox: {
+    width: 22,
+    height: 22,
+    borderWidth: 2,
+    borderColor: '#98A0AA',
+    borderRadius: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterCheckboxSelected: {
+    backgroundColor: '#0078B8',
+    borderColor: '#0078B8',
+  },
+  filterOptionText: {
+    marginLeft: 16,
+    color: '#343540',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  filterActionRow: {
+    flexDirection: 'row',
+    gap: 14,
+    marginTop: 18,
+    paddingHorizontal: 22,
+  },
+  filterClearBtn: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#F3F4FA',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterClearText: {
+    color: '#8A8D9B',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  filterApplyBtn: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: '#0078B8',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterApplyText: {
+    color: COLORS.white,
+    fontSize: 15,
     fontWeight: '700',
   },
 });

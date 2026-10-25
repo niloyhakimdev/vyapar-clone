@@ -24,6 +24,12 @@ import type { DbRow } from '../../repositories/BaseRepository';
 import { InventoryProductRow, listProducts } from '../../services/InventoryQueryService';
 import { saveDocument } from '../../services/DocumentService';
 import { exportAndPrintReport, exportAndShareReport, exportReport, showOfflineOnlyMessage } from '../../services/ActionService';
+import {
+  convertFromBaseQuantity,
+  convertUnitPrice,
+  getAvailableProductUnits,
+  getUnitCode,
+} from '../../utils/unitConversion';
 
 type SaleMode = 'credit' | 'cash';
 type BalanceType = 'receive' | 'pay';
@@ -53,6 +59,7 @@ type Customer = {
   name: string;
   phone?: string;
   due: number;
+  creditLimit?: number;
 };
 
 type PickerItem = {
@@ -60,6 +67,10 @@ type PickerItem = {
   name: string;
   stock: number;
   rate: number;
+  baseRate?: number;
+  unit?: string;
+  secondaryUnit?: string | null;
+  conversionRate?: number;
   units: string[];
 };
 
@@ -105,15 +116,26 @@ const mapCustomerRow = (row: DbRow): Customer => ({
   name: String(row.name ?? 'Customer'),
   phone: row.phone ? String(row.phone) : undefined,
   due: Number(row.current_balance ?? row.opening_balance ?? 0),
+  creditLimit: Number(row.credit_limit ?? 0) || 0,
 });
 
-const mapProductRow = (row: InventoryProductRow): PickerItem => ({
-  id: row.id,
-  name: row.name,
-  stock: Number(row.current_stock ?? 0),
-  rate: Number(row.sale_price ?? 0),
-  units: [row.unit || 'PCS'],
-});
+const mapProductRow = (row: InventoryProductRow): PickerItem => {
+  const pUnit = row.unit ? getUnitCode(row.unit) : 'PCS';
+  const sUnit = row.secondary_unit ? getUnitCode(row.secondary_unit) : null;
+  const rate = Number(row.sale_price ?? 0);
+  const units = getAvailableProductUnits(pUnit, sUnit);
+  return {
+    id: row.id,
+    name: row.name,
+    stock: Number(row.current_stock ?? 0),
+    rate,
+    baseRate: rate,
+    unit: pUnit,
+    secondaryUnit: sUnit,
+    conversionRate: Number(row.conversion_rate) > 0 ? Number(row.conversion_rate) : 1,
+    units,
+  };
+};
 
 const mergeCustomers = (priority: Customer[], rows: Customer[]) => {
   const seen = new Set<string>();
@@ -429,16 +451,8 @@ export default function SaleInvoiceScreen({ navigation, route }: any) {
   const handleMoreOption = async (option: string) => {
     setMoreVisible(false);
     try {
-      if (option === 'print') {
-        await exportAndPrintReport('sales_reports');
-        return;
-      }
-      if (option === 'share_invoice' || option === 'whatsapp') {
-        await exportAndShareReport('sales_reports', 'pdf');
-        return;
-      }
-      if (option === 'download_pdf') {
-        await exportReport('sales_reports', 'pdf');
+      if (option === 'print' || option === 'share_invoice' || option === 'whatsapp' || option === 'download_pdf') {
+        Alert.alert('Save Required', 'Please save the invoice first to print or share the invoice document.');
         return;
       }
       if (option === 'duplicate_invoice') {
@@ -514,6 +528,7 @@ export default function SaleInvoiceScreen({ navigation, route }: any) {
             </Text>
             <Text style={[styles.customerDue, customer.due > 0 && styles.customerDueRed]} numberOfLines={1} allowFontScaling={false}>
               {customer.due > 0 ? t('sale.due_amount', { amount: money(customer.due) }) : money(0)}
+              {customer.creditLimit && customer.creditLimit > 0 ? ` • Limit: ${money(customer.creditLimit)}` : ''}
             </Text>
             <Ionicons name="chevron-forward" size={18} color="#9BA1AA" />
           </TouchableOpacity>
@@ -533,7 +548,16 @@ export default function SaleInvoiceScreen({ navigation, route }: any) {
               {item.name}
             </Text>
             <Text style={styles.itemStockText} allowFontScaling={false}>
-              {t('sale.stock_count', { stock: item.stock, unit: item.selectedUnit })}
+              {t('sale.stock_count', {
+                stock: convertFromBaseQuantity(
+                  item.stock,
+                  item.selectedUnit,
+                  item.unit || item.units[0],
+                  item.secondaryUnit,
+                  item.conversionRate,
+                ).toFixed(1),
+                unit: item.selectedUnit,
+              })}
             </Text>
           </View>
           <TouchableOpacity
@@ -571,18 +595,38 @@ export default function SaleInvoiceScreen({ navigation, route }: any) {
           </View>
 
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.unitScroll}>
-            {item.units.map((unit) => (
-              <TouchableOpacity
-                key={unit}
-                style={[styles.unitChip, item.selectedUnit === unit && styles.unitChipActive]}
-                activeOpacity={0.75}
-                onPress={() => updateInvoiceItem(item.id, { selectedUnit: unit })}
-              >
-                <Text style={[styles.unitChipText, item.selectedUnit === unit && styles.unitChipTextActive]} allowFontScaling={false}>
-                  {unit}
-                </Text>
-              </TouchableOpacity>
-            ))}
+            {item.units.map((unit) => {
+              const isActive = item.selectedUnit === unit;
+              return (
+                <TouchableOpacity
+                  key={unit}
+                  style={[styles.unitChip, isActive && styles.unitChipActive]}
+                  activeOpacity={0.75}
+                  onPress={() => {
+                    if (item.selectedUnit === unit) return;
+                    const baseRate = item.baseRate ?? item.rate;
+                    const newRate = convertUnitPrice(
+                      baseRate,
+                      unit,
+                      item.unit || item.units[0],
+                      item.secondaryUnit,
+                      item.conversionRate,
+                    );
+                    updateInvoiceItem(item.id, {
+                      selectedUnit: unit,
+                      rate: newRate,
+                    });
+                  }}
+                >
+                  <Text
+                    style={[styles.unitChipText, isActive && styles.unitChipTextActive]}
+                    allowFontScaling={false}
+                  >
+                    {unit}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
           </ScrollView>
         </View>
 
@@ -697,6 +741,33 @@ export default function SaleInvoiceScreen({ navigation, route }: any) {
             </View>
 
             {renderCustomerSuggestions()}
+
+            {selectedCustomer && selectedCustomer.creditLimit && selectedCustomer.creditLimit > 0 ? (
+              <View
+                style={[
+                  styles.creditLimitNotice,
+                  selectedCustomer.due > selectedCustomer.creditLimit && styles.creditLimitNoticeWarning,
+                ]}
+              >
+                <Ionicons
+                  name={selectedCustomer.due > selectedCustomer.creditLimit ? 'warning' : 'shield-checkmark'}
+                  size={16}
+                  color={selectedCustomer.due > selectedCustomer.creditLimit ? '#D13D65' : '#087EA3'}
+                />
+                <Text
+                  style={[
+                    styles.creditLimitNoticeText,
+                    selectedCustomer.due > selectedCustomer.creditLimit && styles.creditLimitNoticeTextWarning,
+                  ]}
+                  allowFontScaling={false}
+                >
+                  {t('party.credit_limit')}: {money(selectedCustomer.creditLimit)}
+                  {selectedCustomer.due > selectedCustomer.creditLimit
+                    ? ` (${t('party.credit_limit_exceeded')})`
+                    : ` • Available: ${money(Math.max(0, selectedCustomer.creditLimit - selectedCustomer.due))}`}
+                </Text>
+              </View>
+            ) : null}
 
             <TouchableOpacity style={styles.addItemsCard} activeOpacity={0.8} onPress={() => navigation.navigate('AddItemsToSale')}>
               <Ionicons name="add-circle" size={25} color="#0D86D9" />
@@ -1047,6 +1118,31 @@ const styles = StyleSheet.create({
   blueSeparator: { height: 16, backgroundColor: '#EAF6FF' },
   formArea: { backgroundColor: COLORS.white, paddingHorizontal: 24, paddingTop: 36, paddingBottom: 24 },
   customerInputWrap: { position: 'relative', marginBottom: 12 },
+  creditLimitNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: '#F0F9FF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    marginBottom: 12,
+  },
+  creditLimitNoticeWarning: {
+    backgroundColor: '#FFF1F2',
+    borderColor: '#FECDD3',
+  },
+  creditLimitNoticeText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0369A1',
+    flex: 1,
+  },
+  creditLimitNoticeTextWarning: {
+    color: '#BE123C',
+  },
   floatingLabel: {
     position: 'absolute',
     left: 14,

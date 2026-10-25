@@ -9,7 +9,7 @@ import * as XLSX from 'xlsx';
 import { execute, queryAll, queryFirst, runInTransaction } from '../database/sqlite';
 import { TableName, tableColumns } from '../database/sqliteSchema';
 import { enqueueEntityMutation } from '../offline/offlineQueue';
-import { getStoredSession } from '../offline/tokenStorage';
+import { getStoredSession, saveSession } from '../offline/tokenStorage';
 import { createId } from '../utils/id';
 import { nowIso } from '../utils/dates';
 import { getSettingValue, setSettingValue } from './SettingsPersistenceService';
@@ -328,31 +328,51 @@ export async function readBackupPreview(fileUri: string, fileName = 'backup.hgba
 }
 
 export async function restoreBackup(preview: BackupPreview) {
-  const companyId = await getActiveCompanyId();
-  validateBackupPreview(preview, companyId);
+  const currentCompanyId = await getActiveCompanyId();
+  validateBackupPreview(preview, currentCompanyId);
+  const targetCompanyId = preview.metadata.companyId || currentCompanyId;
+
   await runInTransaction(async (db) => {
-    for (const table of [...RESTORE_TABLES].reverse()) {
-      await db.runAsync(`DELETE FROM ${table} WHERE company_id = ?`, companyId);
+    const companyIdsToClean = Array.from(new Set([targetCompanyId, currentCompanyId].filter(Boolean)));
+    for (const cid of companyIdsToClean) {
+      for (const table of [...RESTORE_TABLES].reverse()) {
+        await db.runAsync(`DELETE FROM ${table} WHERE company_id = ?`, cid);
+      }
     }
     for (const table of RESTORE_TABLES) {
       const rows = preview.snapshot[table] ?? [];
       for (const row of rows) {
-        if (row.company_id !== companyId) continue;
-        const columns = tableColumns[table].filter((column) => Object.prototype.hasOwnProperty.call(row, column));
+        const normalizedRow: Record<string, unknown> = { ...row, company_id: row.company_id || targetCompanyId };
+        const columns = tableColumns[table].filter((column) => Object.prototype.hasOwnProperty.call(normalizedRow, column));
         if (!columns.length) continue;
         const placeholders = columns.map(() => '?').join(', ');
-        const values = columns.map((column) => toSqlValue(row[column]));
+        const values = columns.map((column) => toSqlValue(normalizedRow[column]));
         await db.runAsync(`INSERT OR REPLACE INTO ${table} (${columns.join(', ')}) VALUES (${placeholders})`, ...(values as any[]));
       }
     }
   });
+
+  const restoredCompany = preview.snapshot.companies?.[0];
+  const restoredProfile = preview.snapshot.business_profiles?.[0];
+  const restoredUser = preview.snapshot.users?.[0];
+  const existingSession = await getStoredSession();
+
+  await saveSession({
+    userId: String(restoredUser?.id || existingSession?.userId || 'restored_user'),
+    companyId: targetCompanyId,
+    roleId: 'owner',
+    businessName: String(restoredProfile?.business_name || restoredCompany?.name || existingSession?.businessName || 'My Business'),
+    phoneNumber: String(restoredUser?.phone || existingSession?.phoneNumber || ''),
+    token: existingSession?.token || null,
+  });
+
   const restoredAt = nowIso();
   await execute(
     `INSERT INTO backups (id, company_id, file_name, file_uri, storage_type, status, size_bytes, metadata, created_at, restored_at, sync_status)
      VALUES (?, ?, ?, ?, 'local', 'restored', 0, ?, ?, ?, 'synced')`,
-    [createId('backup_restore'), companyId, preview.fileName, preview.fileUri, JSON.stringify(preview.metadata), restoredAt, restoredAt],
+    [createId('backup_restore'), targetCompanyId, preview.fileName, preview.fileUri, JSON.stringify(preview.metadata), restoredAt, restoredAt],
   );
-  await recordSyncLog(companyId, 'restore', 'completed', 'Backup restored successfully.', { fileName: preview.fileName, counts: preview.counts });
+  await recordSyncLog(targetCompanyId, 'restore', 'completed', 'Backup restored successfully.', { fileName: preview.fileName, counts: preview.counts });
 }
 
 export async function pickImportFile(module: ImportModule) {
@@ -552,14 +572,33 @@ function extractMedia(snapshot: BackupSnapshot) {
   }));
 }
 
+const MASTER_BACKUP_SALT = 'hisabghor:app_backup_master_v1';
+const MASTER_BACKUP_KEY = CryptoJS.SHA256(MASTER_BACKUP_SALT).toString();
+
 function encryptPayload(payload: string, companyId: string) {
-  return CryptoJS.AES.encrypt(payload, backupKey(companyId)).toString();
+  return CryptoJS.AES.encrypt(payload, MASTER_BACKUP_KEY).toString();
 }
 
 function decryptPayload(payload: string, companyId: string) {
-  const decrypted = CryptoJS.AES.decrypt(payload, backupKey(companyId)).toString(CryptoJS.enc.Utf8);
-  if (!decrypted) throw new Error('Backup could not be decrypted. Please select a backup from this company.');
-  return decrypted;
+  // 1. Try master backup key (for modern backups)
+  try {
+    const decrypted = CryptoJS.AES.decrypt(payload, MASTER_BACKUP_KEY).toString(CryptoJS.enc.Utf8);
+    if (decrypted) return decrypted;
+  } catch {}
+
+  // 2. Fallback to company-specific key (for older backups)
+  try {
+    const decrypted = CryptoJS.AES.decrypt(payload, backupKey(companyId)).toString(CryptoJS.enc.Utf8);
+    if (decrypted) return decrypted;
+  } catch {}
+
+  // 3. Fallback to local_company default key
+  try {
+    const decrypted = CryptoJS.AES.decrypt(payload, backupKey('local_company')).toString(CryptoJS.enc.Utf8);
+    if (decrypted) return decrypted;
+  } catch {}
+
+  throw new Error('Backup could not be decrypted. Please verify the backup file is valid.');
 }
 
 function backupKey(companyId: string) {
@@ -585,11 +624,10 @@ function base64ToBytes(base64: string) {
   return bytes;
 }
 
-function validateBackupPreview(preview: BackupPreview, companyId: string) {
-  if (preview.metadata.app !== 'hisab-ghor') throw new Error('Invalid backup file.');
-  if (preview.metadata.companyId !== companyId) throw new Error('This backup belongs to a different company.');
-  if (!preview.snapshot.companies?.length && !preview.snapshot.business_profiles?.length) {
-    throw new Error('Backup preview has no company data to restore.');
+function validateBackupPreview(preview: BackupPreview, currentCompanyId: string) {
+  if (preview.metadata.app !== 'hisab-ghor') throw new Error('Invalid backup file. Format not recognized.');
+  if (!preview.snapshot.companies?.length && !preview.snapshot.business_profiles?.length && !Object.keys(preview.snapshot).length) {
+    throw new Error('Backup preview has no data to restore.');
   }
 }
 
@@ -718,6 +756,17 @@ function synonymField(key: string) {
     sku: 'sku',
     barcode: 'barcode',
     unit: 'unit',
+    secondaryunit: 'secondary_unit',
+    secondary_unit: 'secondary_unit',
+    subunit: 'secondary_unit',
+    sub_unit: 'secondary_unit',
+    conversionrate: 'conversion_rate',
+    conversion_rate: 'conversion_rate',
+    conversion: 'conversion_rate',
+    ratio: 'conversion_rate',
+    creditlimit: 'credit_limit',
+    credit_limit: 'credit_limit',
+    openingstockvalue: 'opening_stock_value',
   };
   return synonyms[key];
 }
@@ -773,23 +822,47 @@ async function insertImportRow(db: any, companyId: string, module: ImportModule,
   if (module === 'items' || module === 'inventory') {
     const categoryName = fieldValue(row, 'category');
     const categoryId = categoryName ? await findOrCreateCategory(db, companyId, categoryName) : null;
+    const stock = numberField(row, 'current_stock') || numberField(row, 'quantity');
+    const salePrice = numberField(row, 'sale_price');
+    const purchasePrice = numberField(row, 'purchase_price');
+    const productId = createId('product');
+    const unit = fieldValue(row, 'unit') || 'PCS';
+    const secondaryUnit = optionalField(row, 'secondary_unit');
+    const conversionRate = numberField(row, 'conversion_rate') || 1;
+
     await db.runAsync(
-      `INSERT INTO products (id, company_id, category_id, name, sku, barcode, unit, sale_price, purchase_price, current_stock, low_stock_qty, batch_enabled, serial_enabled, status, created_at, updated_at, version, sync_status, is_deleted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'active', ?, ?, 1, 'synced', 0)`,
-      createId('product'),
+      `INSERT INTO products (id, company_id, category_id, name, sku, barcode, unit, secondary_unit, conversion_rate, sale_price, purchase_price, current_stock, low_stock_qty, batch_enabled, serial_enabled, status, created_at, updated_at, version, sync_status, is_deleted)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'active', ?, ?, 1, 'synced', 0)`,
+      productId,
       companyId,
       categoryId,
       fieldValue(row, 'name'),
       optionalField(row, 'sku'),
       optionalField(row, 'barcode'),
-      fieldValue(row, 'unit') || 'PCS',
-      numberField(row, 'sale_price'),
-      numberField(row, 'purchase_price'),
-      numberField(row, 'current_stock') || numberField(row, 'quantity'),
+      unit,
+      secondaryUnit,
+      conversionRate,
+      salePrice,
+      purchasePrice,
+      stock,
       numberField(row, 'low_stock_qty'),
       now,
       now,
     );
+
+    if (stock > 0) {
+      await db.runAsync(
+        `INSERT INTO stock_movements (id, company_id, product_id, type, quantity, unit_cost, reference_type, reference_id, notes, created_at, sync_status, is_deleted)
+         VALUES (?, ?, ?, 'in', ?, ?, 'opening_stock', ?, 'Imported opening stock', ?, 'synced', 0)`,
+        createId('stock_movement'),
+        companyId,
+        productId,
+        stock,
+        purchasePrice,
+        productId,
+        now,
+      );
+    }
     return;
   }
   if (module === 'suppliers') {
@@ -866,7 +939,7 @@ async function findOrCreateCategory(db: any, companyId: string, name: string) {
 async function insertParty(db: any, table: 'customers' | 'suppliers', companyId: string, row: Record<string, unknown>, now: string) {
   await db.runAsync(
     `INSERT INTO ${table} (id, company_id, name, phone, email, address, opening_balance, current_balance, credit_limit, status, created_at, updated_at, version, sync_status, is_deleted)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, 1, 'synced', 0)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, 'synced', 0)`,
     createId(table === 'customers' ? 'customer' : 'supplier'),
     companyId,
     fieldValue(row, 'name'),
@@ -875,6 +948,7 @@ async function insertParty(db: any, table: 'customers' | 'suppliers', companyId:
     optionalField(row, 'address'),
     numberField(row, 'opening_balance'),
     numberField(row, 'current_balance') || numberField(row, 'opening_balance'),
+    numberField(row, 'credit_limit'),
     now,
     now,
   );
@@ -893,7 +967,7 @@ async function loadExportRows(companyId: string, module: ExportModule, filters: 
   if (module === 'inventory_reports') {
     const categoryFilter = filters.category ? 'AND (pc.name = ? OR p.category_id = ?)' : '';
     return queryAll<Record<string, unknown>>(
-      `SELECT p.name, p.sku, p.barcode, p.unit, pc.name as category, p.sale_price, p.purchase_price, p.current_stock, p.low_stock_qty, p.status
+      `SELECT p.name, p.sku, p.barcode, p.unit, p.secondary_unit, p.conversion_rate, pc.name as category, p.sale_price, p.purchase_price, p.current_stock, p.low_stock_qty, p.status
        FROM products p
        LEFT JOIN product_categories pc ON pc.id = p.category_id
        WHERE p.company_id = ? AND p.is_deleted = 0 ${categoryFilter}
@@ -970,11 +1044,11 @@ async function loadExportRows(companyId: string, module: ExportModule, filters: 
   }
   if (module === 'party_ledgers') {
     const customers = await queryAll<Record<string, unknown>>(
-      "SELECT 'Customer' as party_type, name, phone, email, address, opening_balance, current_balance, status FROM customers WHERE company_id = ? AND is_deleted = 0",
+      "SELECT 'Customer' as party_type, name, phone, email, address, opening_balance, current_balance, credit_limit, status FROM customers WHERE company_id = ? AND is_deleted = 0",
       [companyId],
     );
     const suppliers = await queryAll<Record<string, unknown>>(
-      "SELECT 'Supplier' as party_type, name, phone, email, address, opening_balance, current_balance, status FROM suppliers WHERE company_id = ? AND is_deleted = 0",
+      "SELECT 'Supplier' as party_type, name, phone, email, address, opening_balance, current_balance, credit_limit, status FROM suppliers WHERE company_id = ? AND is_deleted = 0",
       [companyId],
     );
     return [...customers, ...suppliers];

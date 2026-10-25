@@ -23,6 +23,8 @@ import { repositories } from '../../repositories/Repositories';
 import type { DbRow } from '../../repositories/BaseRepository';
 import { useAuthStore } from '../../store/useAuthStore';
 
+import { convertUnitPrice, getAvailableProductUnits, getUnitCode } from '../../utils/unitConversion';
+
 type Customer = {
   id: string;
   name: string;
@@ -39,6 +41,9 @@ type DeliveryItem = {
   remainingQty: number;
   rate: number;
   remarks: string;
+  units?: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
 };
 
 type InventoryItem = {
@@ -47,6 +52,8 @@ type InventoryItem = {
   stock: number;
   price: number;
   units: string[];
+  secondaryUnit?: string;
+  conversionRate?: number;
   category: string;
 };
 
@@ -206,11 +213,14 @@ export default function DeliveryNoteScreen({ navigation, route }: any) {
           id: item.id,
           name: item.name,
           quantity: 1,
-          unit: item.units[0],
+          unit: item.units[0] || 'PCS',
           deliveryQty: 1,
           remainingQty: 0,
           rate: item.price,
           remarks: '',
+          units: item.units,
+          secondaryUnit: item.secondaryUnit,
+          conversionRate: item.conversionRate,
         },
       ];
     });
@@ -352,10 +362,21 @@ export default function DeliveryNoteScreen({ navigation, route }: any) {
             keyboardType="numeric"
             allowFontScaling={false}
           />
-          <View style={styles.unitBox}>
+          <TouchableOpacity
+            style={styles.unitBox}
+            activeOpacity={item.units && item.units.length > 1 ? 0.7 : 1}
+            onPress={() => {
+              if (!item.units || item.units.length <= 1) return;
+              const nextUnit = item.unit === item.units[0] ? item.units[1] : item.units[0];
+              const nextRate = item.secondaryUnit && item.conversionRate
+                ? convertUnitPrice(item.rate, item.unit, nextUnit, item.secondaryUnit, item.conversionRate)
+                : item.rate;
+              updateDeliveryItem(item.id, { unit: nextUnit, rate: nextRate });
+            }}
+          >
             <Text style={styles.smallLabel} allowFontScaling={false}>{t('delivery_note.unit')}</Text>
             <Text style={styles.unitText} allowFontScaling={false}>{item.unit}</Text>
-          </View>
+          </TouchableOpacity>
           <TextInput
             style={styles.lineInput}
             value={String(item.deliveryQty)}
@@ -659,7 +680,9 @@ function mapProductRow(row: InventoryProductRow): InventoryItem {
     name: row.name || 'Unnamed Item',
     stock: Number(row.current_stock ?? 0),
     price: Number(row.sale_price ?? 0),
-    units: [row.unit || 'PCS'],
+    units: getAvailableProductUnits(row.unit, row.secondary_unit),
+    secondaryUnit: row.secondary_unit ? getUnitCode(row.secondary_unit) : undefined,
+    conversionRate: row.conversion_rate ? Number(row.conversion_rate) : undefined,
     category: row.category_name || 'Uncategorized',
   };
 }
